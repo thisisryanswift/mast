@@ -44,6 +44,8 @@ struct ProtocolFixture {
     legacy_svc: Service,
     legacy_sse_svc: Service,
     badinit_svc: Service,
+    badcat_svc: Service,
+    basic_auth_svc: Service,
     mock: Arc<MockState>,
     _server: Server,
 }
@@ -123,6 +125,10 @@ impl ProtocolFixture {
         let legacy_svc = make_service("legacy", "legacy", McpTransport::StreamableHttp);
         let legacy_sse_svc = make_service("legacy_sse", "legacy_sse/sse", McpTransport::LegacySse);
         let badinit_svc = make_service("badinit", "badinit", McpTransport::StreamableHttp);
+        let badcat_svc = make_service("badcat", "badcat", McpTransport::StreamableHttp);
+        let mut basic_auth_svc =
+            make_service("basic_auth", "basic_auth", McpTransport::StreamableHttp);
+        basic_auth_svc.auth_mode = AuthMode::StaticHeader;
 
         for svc in [
             &modern_svc,
@@ -131,16 +137,26 @@ impl ProtocolFixture {
             &legacy_svc,
             &legacy_sse_svc,
             &badinit_svc,
+            &badcat_svc,
+            &basic_auth_svc,
         ] {
             store.create_service(svc).await.unwrap();
+            let secret_payload = if svc.slug == "basic_auth" {
+                StaticSecretPayload {
+                    header_name: Some("Authorization".into()),
+                    value: "Basic dXNlcjpwYXNz".into(),
+                }
+            } else {
+                StaticSecretPayload {
+                    header_name: None,
+                    value: format!("{}-upstream-secret", svc.slug),
+                }
+            };
             wiring
                 .put(
                     svc,
                     CredentialKind::StaticSecret,
-                    &StaticSecretPayload {
-                        header_name: None,
-                        value: format!("{}-upstream-secret", svc.slug),
-                    },
+                    &secret_payload,
                     None,
                     now,
                 )
@@ -165,6 +181,8 @@ impl ProtocolFixture {
                 ("read", PolicyEffect::Allow),
                 ("wetter_zürich", PolicyEffect::Allow),
                 ("deploy_region", PolicyEffect::Allow),
+                ("malformed_number_header", PolicyEffect::Allow),
+                ("malformed_reserved_header", PolicyEffect::Allow),
                 ("sse_ping_call", PolicyEffect::Allow),
                 ("sse_elicit_call", PolicyEffect::Allow),
                 ("sse_input_req", PolicyEffect::Allow),
@@ -223,6 +241,8 @@ impl ProtocolFixture {
             legacy_svc,
             legacy_sse_svc,
             badinit_svc,
+            badcat_svc,
+            basic_auth_svc,
             mock,
             _server: server,
         }
@@ -344,14 +364,48 @@ fn upstream_tool_catalog() -> Value {
         {
             "name": "deploy_region",
             "title": "Deploy Region",
-            "description": "Schema-directed Mcp-Param header tool",
+            "description": "Nested schema-directed Mcp-Param header tool",
+            "inputSchema": {
+                "type": "object",
+                "required": ["loc"],
+                "properties": {
+                    "loc": {
+                        "type": "object",
+                        "required": ["zone"],
+                        "properties": {
+                            "zone": {"type": "string", "x-mcp-header": "Zone"}
+                        }
+                    },
+                    "options": {
+                        "type": "object",
+                        "properties": {
+                            "region": {"type": "string", "x-mcp-header": "Region"},
+                            "retries": {"type": "integer", "x-mcp-header": "Retries"}
+                        }
+                    },
+                    "dry_run": {"type": "boolean", "x-mcp-header": "Dry-Run"}
+                }
+            },
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "malformed_number_header",
+            "description": "Invalid floating-point number x-mcp-header definition (must be excluded)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "region": {"type": "string", "x-mcp-header": "Region"},
-                    "dry_run": {"type": "boolean", "x-mcp-header": "Dry-Run"},
-                    "evil_auth": {"type": "string", "x-mcp-header": "Authorization"},
-                    "evil_mcp": {"type": "string", "x-mcp-header": "Mcp-Name"}
+                    "score": {"type": "number", "x-mcp-header": "Score"}
+                }
+            },
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "malformed_reserved_header",
+            "description": "Invalid reserved Authorization x-mcp-header definition (must be excluded)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "evil_auth": {"type": "string", "x-mcp-header": "Authorization"}
                 }
             },
             "annotations": {"readOnlyHint": true}
@@ -403,9 +457,12 @@ async fn mock_upstream(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
-        != Some(&format!("Bearer {upstream}-upstream-secret"))
-    {
+    let expected_auth = if upstream == "basic_auth" {
+        "Basic dXNlcjpwYXNz".to_owned()
+    } else {
+        format!("Bearer {upstream}-upstream-secret")
+    };
+    if headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(expected_auth.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let rpc: Value = serde_json::from_slice(&body).unwrap();
@@ -413,6 +470,20 @@ async fn mock_upstream(
     let method = rpc["method"].as_str().unwrap_or_default();
     mock.calls.lock().await.push(format!("{upstream}:{method}"));
     let tools = upstream_tool_catalog();
+
+    if upstream == "badcat" && matches!(method, "resources/list" | "prompts/list") {
+        let mut resp = Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {"resultType": "input_required", "inputRequests": {}}
+        }))
+        .into_response();
+        resp.headers_mut().insert(
+            "mcp-protocol-version",
+            HeaderValue::from_static("2026-07-28"),
+        );
+        return resp;
+    }
 
     if upstream == "badinit" {
         return Json(json!({
@@ -445,8 +516,10 @@ async fn mock_upstream(
             .into_response();
     }
 
-    let use_modern = matches!(upstream.as_str(), "modern" | "modern404")
-        || (upstream == "dual" && hdr_ver == Some("2026-07-28"));
+    let use_modern = matches!(
+        upstream.as_str(),
+        "modern" | "modern404" | "badcat" | "basic_auth"
+    ) || (upstream == "dual" && hdr_ver == Some("2026-07-28"));
 
     if use_modern {
         if method == "initialize" {
@@ -934,6 +1007,11 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
         "mast-bundle-suite"
     );
 
+    let modern_meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+
     // 2. Stateless `2026-07-28` `tools/list`, `resources/list`, `prompts/list`, `resources/read`,
     // and `tools/call` against modern, dual, and legacy Services!
     for svc in [&f.modern_svc, &f.dual_svc, &f.legacy_svc] {
@@ -950,7 +1028,7 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "tools/list",
-                    "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+                    "params": {"_meta": modern_meta}
                 }),
             )
             .await
@@ -961,7 +1039,11 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
         assert_eq!(listed["result"]["cacheScope"], "private");
         assert_eq!(listed["result"]["ttlMs"], 0);
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert!(tools.iter().all(|t| t["name"] != "write"));
+        assert!(tools.iter().all(|t| {
+            t["name"] != "write"
+                && t["name"] != "malformed_number_header"
+                && t["name"] != "malformed_reserved_header"
+        }));
         assert_eq!(tools[0]["title"], "Read Data");
 
         for catalog_method in ["resources/list", "prompts/list"] {
@@ -977,7 +1059,7 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
                         "jsonrpc": "2.0",
                         "id": 20,
                         "method": catalog_method,
-                        "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+                        "params": {"_meta": modern_meta}
                     }),
                 )
                 .await
@@ -1003,7 +1085,7 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
                     "method": "resources/read",
                     "params": {
                         "uri": "memo://public",
-                        "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+                        "_meta": modern_meta
                     }
                 }),
             )
@@ -1063,7 +1145,7 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
                     "jsonrpc": "2.0",
                     "id": 33,
                     "method": "tools/call",
-                    "params": {"name": "write", "arguments": {}}
+                    "params": {"name": "write", "arguments": {}, "_meta": modern_meta}
                 }),
             )
             .await
@@ -1073,9 +1155,10 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
         assert_eq!(denied_json["result"]["isError"], true);
     }
 
-    // 3. Sync tools on `modern` AND `modern404` (`Auto` transport rejecting `initialize` with `404/-32601`!),
-    // then verify schema-directed `x-mcp-header` -> `Mcp-Param-*` headers on BOTH direct Service and Bundle!
-    for svc in [&f.modern_svc, &f.modern404_svc] {
+    // 3. Sync tools on `modern`, `modern404` (`Auto` transport rejecting `initialize` with `404/-32601`),
+    // AND `basic_auth` (`AuthMode::StaticHeader` with `Authorization: Basic ...`), verifying malformed
+    // `x-mcp-header` tool definitions (`type: "number"`, reserved `Authorization`) are excluded!
+    for svc in [&f.modern_svc, &f.modern404_svc, &f.basic_auth_svc] {
         let current = f.store.get_service_by_id(&svc.id).await.unwrap().unwrap();
         let synced = f
             .gateway
@@ -1083,10 +1166,39 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
             .await
             .unwrap();
         assert_eq!(synced.len(), 8, "sync on {}", svc.slug);
+        assert!(synced.iter().all(|t| {
+            t.name != "malformed_number_header" && t.name != "malformed_reserved_header"
+        }));
     }
 
-    // Direct Service `x-mcp-header` call -> emits `Mcp-Param-Region` & `Mcp-Param-Dry-Run`, drops reserved `Authorization`/`Mcp-Name`!
+    // Verify `tools/call` on `basic_auth_svc` (`AuthMode::StaticHeader` with `Authorization: Basic ...`) succeeds!
+    let basic_call = f
+        .call_service(
+            &f.basic_auth_svc,
+            Method::POST,
+            f.auth_headers(&[
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", "read"),
+            ]),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 39,
+                "method": "tools/call",
+                "params": {"name": "read", "arguments": {}, "_meta": modern_meta}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        json_body(basic_call).await["result"]["structuredContent"]["tool"],
+        "read"
+    );
+
+    // Direct Service nested `x-mcp-header` call -> validates & emits `Mcp-Param-Zone`, `Mcp-Param-Region`,
+    // `Mcp-Param-Retries`, and `Mcp-Param-Dry-Run`!
     f.mock.last_param_headers.lock().await.clear();
+    let encoded_region = encode_mcp_name("zürich-1");
     let direct_param_resp = f
         .call_service(
             &f.modern_svc,
@@ -1095,6 +1207,10 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
                 ("MCP-Protocol-Version", "2026-07-28"),
                 ("Mcp-Method", "tools/call"),
                 ("Mcp-Name", "deploy_region"),
+                ("Mcp-Param-Zone", "ch-zh-1a"),
+                ("Mcp-Param-Region", encoded_region.to_str().unwrap()),
+                ("Mcp-Param-Retries", "3"),
+                ("Mcp-Param-Dry-Run", "true"),
             ]),
             json!({
                 "jsonrpc": "2.0",
@@ -1103,11 +1219,11 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
                 "params": {
                     "name": "deploy_region",
                     "arguments": {
-                        "region": "zürich-1",
-                        "dry_run": true,
-                        "evil_auth": "steal",
-                        "evil_mcp": "smuggle"
-                    }
+                        "loc": {"zone": "ch-zh-1a"},
+                        "options": {"region": "zürich-1", "retries": 3},
+                        "dry_run": true
+                    },
+                    "_meta": modern_meta
                 }
             }),
         )
@@ -1122,10 +1238,13 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
         vec![
             ("mcp-param-dry-run".to_owned(), "true".to_owned()),
             ("mcp-param-region".to_owned(), "zürich-1".to_owned()),
+            ("mcp-param-retries".to_owned(), "3".to_owned()),
+            ("mcp-param-zone".to_owned(), "ch-zh-1a".to_owned()),
         ]
     );
 
-    // Bundle `tools/list`, `resources/list`, `prompts/list`, and prefixed `mod__deploy_region` `x-mcp-header` call!
+    // Bundle `tools/list` (verifying exclusion of malformed `type: "number"` tool definitions),
+    // `resources/list`, `prompts/list`, and prefixed `mod__deploy_region` nested `x-mcp-header` call!
     let bundle_list = f
         .call_bundle(
             f.auth_headers(&[
@@ -1136,7 +1255,7 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/list",
-                "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+                "params": {"_meta": modern_meta}
             }),
         )
         .await
@@ -1145,12 +1264,23 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
     assert_eq!(bundle_list_json["result"]["resultType"], "complete");
     assert_eq!(bundle_list_json["result"]["cacheScope"], "private");
     assert_eq!(bundle_list_json["result"]["ttlMs"], 0);
+    let btools = bundle_list_json["result"]["tools"].as_array().unwrap();
+    assert!(btools.iter().all(|t| {
+        !t["name"]
+            .as_str()
+            .unwrap()
+            .ends_with("malformed_number_header")
+            && !t["name"]
+                .as_str()
+                .unwrap()
+                .ends_with("malformed_reserved_header")
+    }));
 
     for bcat in ["resources/list", "prompts/list"] {
         let bcat_resp = f
             .call_bundle(
                 f.auth_headers(&[("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", bcat)]),
-                json!({"jsonrpc": "2.0", "id": 41, "method": bcat}),
+                json!({"jsonrpc": "2.0", "id": 41, "method": bcat, "params": {"_meta": modern_meta}}),
             )
             .await
             .unwrap();
@@ -1167,6 +1297,10 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
                 ("MCP-Protocol-Version", "2026-07-28"),
                 ("Mcp-Method", "tools/call"),
                 ("Mcp-Name", "mod__deploy_region"),
+                ("Mcp-Param-Zone", "eu-central-2b"),
+                ("Mcp-Param-Region", "eu-central-2"),
+                ("Mcp-Param-Retries", "5"),
+                ("Mcp-Param-Dry-Run", "false"),
             ]),
             json!({
                 "jsonrpc": "2.0",
@@ -1175,10 +1309,11 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
                 "params": {
                     "name": "mod__deploy_region",
                     "arguments": {
-                        "region": "eu-central-2",
-                        "dry_run": false,
-                        "evil_auth": "steal"
-                    }
+                        "loc": {"zone": "eu-central-2b"},
+                        "options": {"region": "eu-central-2", "retries": 5},
+                        "dry_run": false
+                    },
+                    "_meta": modern_meta
                 }
             }),
         )
@@ -1193,6 +1328,38 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
         vec![
             ("mcp-param-dry-run".to_owned(), "false".to_owned()),
             ("mcp-param-region".to_owned(), "eu-central-2".to_owned()),
+            ("mcp-param-retries".to_owned(), "5".to_owned()),
+            ("mcp-param-zone".to_owned(), "eu-central-2b".to_owned()),
+        ]
+    );
+
+    // Pre-2026-07-28 Bundle client omits `Mcp-Param-*` headers, and MAST derives nested `Mcp-Param-*`
+    // headers for the 2026-07-28 upstream automatically!
+    f.mock.last_param_headers.lock().await.clear();
+    let legacy_to_modern_bundle = f
+        .call_bundle(
+            f.auth_headers(&[("MCP-Protocol-Version", "2025-11-25")]),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 44,
+                "method": "tools/call",
+                "params": {
+                    "name": "mod__deploy_region",
+                    "arguments": {
+                        "loc": {"zone": "ap-northeast-1a"},
+                        "options": {"retries": 2}
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_to_modern_bundle.status, StatusCode::OK);
+    assert_eq!(
+        *f.mock.last_param_headers.lock().await,
+        vec![
+            ("mcp-param-retries".to_owned(), "2".to_owned()),
+            ("mcp-param-zone".to_owned(), "ap-northeast-1a".to_owned()),
         ]
     );
 
@@ -1208,7 +1375,7 @@ async fn protocol_2026_07_28_stateless_client_works_across_modern_dual_and_legac
                 "jsonrpc": "2.0",
                 "id": 43,
                 "method": "tools/call",
-                "params": {"name": "mod__write", "arguments": {}}
+                "params": {"name": "mod__write", "arguments": {}, "_meta": modern_meta}
             }),
         )
         .await
@@ -1548,27 +1715,163 @@ async fn strict_2026_07_28_headers_405_routing_and_unified_sanitization_across_a
         }
     }
 
-    // Mismatched incoming `Mcp-Param-Region` against inspected `arguments.region` -> 400 / -32020.
-    let bad_param_svc = f
-        .call_service(
-            &f.modern_svc,
-            Method::POST,
-            f.auth_headers(&[
+    // Mismatched OR omitted required `Mcp-Param-*` headers on 2026-07-28 ingress -> 400 / -32020
+    // on both direct Service and Bundle!
+    let modern_meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    for (svc_hdrs, svc_body, bundle_hdrs, bundle_body) in [
+        // Mismatched Mcp-Param-Zone against nested arguments.loc.zone
+        (
+            vec![
                 ("MCP-Protocol-Version", "2026-07-28"),
                 ("Mcp-Method", "tools/call"),
                 ("Mcp-Name", "deploy_region"),
-                ("Mcp-Param-Region", "us-east-1"),
-            ]),
+                ("Mcp-Param-Zone", "us-east-1a"),
+            ],
             json!({
                 "jsonrpc": "2.0", "id": 105, "method": "tools/call",
-                "params": {"name": "deploy_region", "arguments": {"region": "eu-west-1"}}
+                "params": {"name": "deploy_region", "arguments": {"loc": {"zone": "eu-west-1a"}}, "_meta": modern_meta}
             }),
-        )
-        .await
-        .unwrap();
-    let (status, _, err_body) = raw_json(bad_param_svc).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(err_body["error"]["code"], ERR_HEADER_MISMATCH);
+            vec![
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", "mod__deploy_region"),
+                ("Mcp-Param-Zone", "us-east-1a"),
+            ],
+            json!({
+                "jsonrpc": "2.0", "id": 105, "method": "tools/call",
+                "params": {"name": "mod__deploy_region", "arguments": {"loc": {"zone": "eu-west-1a"}}, "_meta": modern_meta}
+            }),
+        ),
+        // Omitted required Mcp-Param-Zone when nested arguments.loc.zone is present
+        (
+            vec![
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", "deploy_region"),
+            ],
+            json!({
+                "jsonrpc": "2.0", "id": 106, "method": "tools/call",
+                "params": {"name": "deploy_region", "arguments": {"loc": {"zone": "eu-west-1a"}}, "_meta": modern_meta}
+            }),
+            vec![
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", "mod__deploy_region"),
+            ],
+            json!({
+                "jsonrpc": "2.0", "id": 106, "method": "tools/call",
+                "params": {"name": "mod__deploy_region", "arguments": {"loc": {"zone": "eu-west-1a"}}, "_meta": modern_meta}
+            }),
+        ),
+        // Omitted root-required Mcp-Param-Zone even when arguments is empty
+        (
+            vec![
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", "deploy_region"),
+            ],
+            json!({
+                "jsonrpc": "2.0", "id": 107, "method": "tools/call",
+                "params": {"name": "deploy_region", "arguments": {}, "_meta": modern_meta}
+            }),
+            vec![
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", "mod__deploy_region"),
+            ],
+            json!({
+                "jsonrpc": "2.0", "id": 107, "method": "tools/call",
+                "params": {"name": "mod__deploy_region", "arguments": {}, "_meta": modern_meta}
+            }),
+        ),
+    ] {
+        let bad_svc = f
+            .call_service(
+                &f.modern_svc,
+                Method::POST,
+                f.auth_headers(&svc_hdrs),
+                svc_body.clone(),
+            )
+            .await
+            .unwrap();
+        let (status, _, err_body) = raw_json(bad_svc).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{svc_body}");
+        assert_eq!(err_body["error"]["code"], ERR_HEADER_MISMATCH, "{svc_body}");
+
+        let bad_bundle = f
+            .call_bundle(f.auth_headers(&bundle_hdrs), bundle_body.clone())
+            .await
+            .unwrap();
+        let (bstatus, _, berr) = raw_json(bad_bundle).await;
+        assert_eq!(bstatus, StatusCode::BAD_REQUEST, "{bundle_body}");
+        assert_eq!(berr["error"]["code"], ERR_HEADER_MISMATCH, "{bundle_body}");
+    }
+
+    // 2b. Missing or non-object `2026-07-28` `_meta` fields (`protocolVersion` + `clientCapabilities` object)
+    // -> HTTP 400 + JSON-RPC `-32602` (`ERR_INVALID_PARAMS`) on both Service and Bundle!
+    for invalid_meta_body in [
+        // Omitted params._meta entirely
+        json!({"jsonrpc": "2.0", "id": 201, "method": "tools/list"}),
+        // Omitted _meta.protocolVersion
+        json!({
+            "jsonrpc": "2.0", "id": 202, "method": "tools/list",
+            "params": {"_meta": {"io.modelcontextprotocol/clientCapabilities": {}}}
+        }),
+        // Omitted _meta.clientCapabilities
+        json!({
+            "jsonrpc": "2.0", "id": 203, "method": "tools/list",
+            "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+        }),
+        // Non-object _meta.clientCapabilities (array / null / string)
+        json!({
+            "jsonrpc": "2.0", "id": 204, "method": "tools/list",
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": []
+            }}
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 205, "method": "tools/list",
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": null
+            }}
+        }),
+    ] {
+        let hdrs = [
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/list"),
+        ];
+        let svc_resp = f
+            .call_service(
+                &f.modern_svc,
+                Method::POST,
+                f.auth_headers(&hdrs),
+                invalid_meta_body.clone(),
+            )
+            .await
+            .unwrap();
+        let (status, _, err_body) = raw_json(svc_resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid_meta_body}");
+        assert_eq!(
+            err_body["error"]["code"], ERR_INVALID_PARAMS,
+            "{invalid_meta_body}"
+        );
+
+        let bundle_resp = f
+            .call_bundle(f.auth_headers(&hdrs), invalid_meta_body.clone())
+            .await
+            .unwrap();
+        let (bstatus, _, berr) = raw_json(bundle_resp).await;
+        assert_eq!(bstatus, StatusCode::BAD_REQUEST, "{invalid_meta_body}");
+        assert_eq!(
+            berr["error"]["code"], ERR_INVALID_PARAMS,
+            "{invalid_meta_body}"
+        );
+    }
 
     // 3. `405 Method Not Allowed` on stateless `2026-07-28` Service GET/DELETE and Bundle GET/DELETE,
     // while legacy Service DELETE without session still returns `NotFound` (`404`).
@@ -1760,8 +2063,35 @@ async fn downstream_sanitization_blocks_unsafe_params_on_streamable_bundle_and_l
 async fn upstream_response_sanitization_blocks_input_required_and_elicitation_while_allowing_ping()
 {
     let f = ProtocolFixture::new().await;
+    let modern_meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
 
-    // Upstream response sanitization across JSON, POST SSE (Service & Bundle), and GET SSE:
+    // Upstream response sanitization across catalogs (`resources/list`, `prompts/list`), JSON `tools/call`,
+    // POST SSE (Service & Bundle), and GET SSE:
+    // (a0) `resultType: "input_required"` on `resources/list` and `prompts/list` fails closed (`Err(MastError::Upstream)`), never HTTP 200!
+    for cat_method in ["resources/list", "prompts/list"] {
+        assert!(matches!(
+            f.call_service(
+                &f.badcat_svc,
+                Method::POST,
+                f.auth_headers(&[
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                    ("Mcp-Method", cat_method),
+                ]),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 299,
+                    "method": cat_method,
+                    "params": {"_meta": modern_meta}
+                })
+            )
+            .await,
+            Err(MastError::Upstream(_))
+        ));
+    }
+
     // (a) `resultType: "input_required"` on JSON `tools/call` fails closed (`Err(MastError::Upstream)`), never HTTP 200!
     assert!(matches!(
         f.call_service(
@@ -1776,7 +2106,7 @@ async fn upstream_response_sanitization_blocks_input_required_and_elicitation_wh
                 "jsonrpc": "2.0",
                 "id": 300,
                 "method": "tools/call",
-                "params": {"name": "json_input_req", "arguments": {}}
+                "params": {"name": "json_input_req", "arguments": {}, "_meta": modern_meta}
             })
         )
         .await,
@@ -1793,7 +2123,7 @@ async fn upstream_response_sanitization_blocks_input_required_and_elicitation_wh
                 "jsonrpc": "2.0",
                 "id": 300,
                 "method": "tools/call",
-                "params": {"name": "mod__json_input_req", "arguments": {}}
+                "params": {"name": "mod__json_input_req", "arguments": {}, "_meta": modern_meta}
             })
         )
         .await,
@@ -1815,7 +2145,7 @@ async fn upstream_response_sanitization_blocks_input_required_and_elicitation_wh
                     "jsonrpc": "2.0",
                     "id": 302,
                     "method": "tools/call",
-                    "params": {"name": bad_sse_tool, "arguments": {}}
+                    "params": {"name": bad_sse_tool, "arguments": {}, "_meta": modern_meta}
                 }),
             )
             .await
@@ -1840,7 +2170,7 @@ async fn upstream_response_sanitization_blocks_input_required_and_elicitation_wh
                     "jsonrpc": "2.0",
                     "id": 302,
                     "method": "tools/call",
-                    "params": {"name": prefixed, "arguments": {}}
+                    "params": {"name": prefixed, "arguments": {}, "_meta": modern_meta}
                 }),
             )
             .await
@@ -1871,7 +2201,7 @@ async fn upstream_response_sanitization_blocks_input_required_and_elicitation_wh
                     "jsonrpc": "2.0",
                     "id": 301,
                     "method": "tools/call",
-                    "params": {"name": prefixed, "arguments": {}}
+                    "params": {"name": prefixed, "arguments": {}, "_meta": modern_meta}
                 }),
             )
             .await

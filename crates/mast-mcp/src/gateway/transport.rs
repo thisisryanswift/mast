@@ -146,6 +146,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .map_err(|_| sse::stream_error())??;
         match (value.get("result"), value.get("error")) {
             (Some(result), None) if result.get("tools").is_some() => {
+                sanitize_upstream_rpc_message(&mut value, Some(rpc.method), None)?;
                 filter_catalogs(&mut value, Some(&access.grant), &rules, req.now_ms)?;
             }
             (None, Some(_)) => {}
@@ -426,9 +427,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 )),
             });
         }
-        let bytes = tokio::time::timeout(RPC_TIMEOUT, sse::bounded_bytes(response))
-            .await
-            .map_err(|_| sse::stream_error())??;
+        let bytes = sse::bounded_bytes(response).await?;
         if rpc.id.is_none()
             || matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT)
             || bytes.iter().all(u8::is_ascii_whitespace)

@@ -19,14 +19,18 @@ export type { MastErrorCode, ErrorEnvelope } from "./errors.js";
 export {
   deriveMcpParamHeaders,
   encodeMcpHeaderValue,
+  hasValidMcpHeaderSchema,
   isSafeMcpParamSuffix,
   parseMcpCallResult,
+  parseMcpHeaderBindings,
   unwrapMcpOutcome,
 } from "./mcp.js";
 export type {
   McpCallOutcome,
   McpContent,
   McpDiscoverResult,
+  McpHeaderBinding,
+  McpHeaderPrimitive,
   McpTool,
   McpToolAnnotations,
   McpToolIcon,

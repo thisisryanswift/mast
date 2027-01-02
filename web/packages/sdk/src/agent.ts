@@ -4,6 +4,7 @@ import {
   deriveMcpParamHeaders,
   encodeMcpHeaderValue,
   extractRpcResponse,
+  hasValidMcpHeaderSchema,
   parseMcpCallResult,
   type McpCallOutcome,
   type McpDiscoverResult,
@@ -62,10 +63,15 @@ function isDiscoveryUnsupportedError(e: unknown): boolean {
   return e.status === 400;
 }
 
-async function readBoundedText(res: Response, maxBytes: number): Promise<string | null> {
+async function readBoundedText(
+  res: Response,
+  maxBytes: number,
+): Promise<{ text: string; truncated: false } | { text: null; truncated: true }> {
   if (!res.body) {
     const text = await res.text();
-    return new TextEncoder().encode(text).byteLength <= maxBytes ? text : null;
+    return new TextEncoder().encode(text).byteLength <= maxBytes
+      ? { text, truncated: false }
+      : { text: null, truncated: true };
   }
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -78,7 +84,7 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string 
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => {});
-          return null;
+          return { text: null, truncated: true };
         }
         chunks.push(value);
       }
@@ -92,7 +98,7 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string 
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(merged);
+  return { text: new TextDecoder().decode(merged), truncated: false };
 }
 
 export type McpCallOptions = {
@@ -227,19 +233,21 @@ export class MastAgentClient {
       paramHeaders,
     );
     if (!res.ok) {
-      // Pure stateless 2026-07-28 or legacy servers may reject `server/discover` or `initialize`
-      // with HTTP 400 or 404 carrying a JSON-RPC error (-32020, -32021, -32022, -32601, -32600).
-      if ((res.status === 400 || res.status === 404) && (method === "server/discover" || method === "initialize")) {
-        const text = await readBoundedText(res.clone(), MAX_ERROR_PROBE_BYTES);
-        if (text !== null) {
-          try {
-            extractRpcResponse(text, res.headers.get("content-type"), id, res.status);
-          } catch (rpcErr) {
-            if (rpcErr instanceof MastSdkError && rpcErr.code === "mcp_error") throw rpcErr;
-          }
+      // Read the non-2xx body ONCE with a 64 KiB cap (never `res.clone()`, which stalls Node's
+      // fetch stream if the cloned reader cancels past 64 KiB while the original branch stays unread).
+      const bounded = await readBoundedText(res, MAX_ERROR_PROBE_BYTES);
+      if (
+        !bounded.truncated &&
+        (res.status === 400 || res.status === 404) &&
+        (method === "server/discover" || method === "initialize")
+      ) {
+        try {
+          extractRpcResponse(bounded.text, res.headers.get("content-type"), id, res.status);
+        } catch (rpcErr) {
+          if (rpcErr instanceof MastSdkError && rpcErr.code === "mcp_error") throw rpcErr;
         }
       }
-      throw await MastSdkError.fromResponse(res);
+      throw MastSdkError.fromText(res.status, res.statusText, bounded.text);
     }
     const rpc = extractRpcResponse(await res.text(), res.headers.get("content-type"), id, res.status);
     return { rpc, res };
@@ -368,7 +376,15 @@ export class MastAgentClient {
         const { rpc } = await this.#rpc(endpoint, "tools/list", cursor ? { cursor } : undefined, state);
         const r = rpc.result as { tools?: McpTool[]; nextCursor?: string } | undefined;
         if (!r || !Array.isArray(r.tools)) throw new MastSdkError(200, "invalid_response", "tools/list result lacks tools");
-        tools.push(...r.tools);
+        for (const tool of r.tools) {
+          const schema =
+            tool.inputSchema && typeof tool.inputSchema === "object" && !Array.isArray(tool.inputSchema)
+              ? tool.inputSchema
+              : undefined;
+          if (tool.inputSchema !== undefined && schema === undefined) continue;
+          if (!hasValidMcpHeaderSchema(schema)) continue;
+          tools.push(tool);
+        }
         cursor = typeof r.nextCursor === "string" && r.nextCursor ? r.nextCursor : undefined;
       } while (cursor);
       const schemaMap = new Map<string, Record<string, unknown>>();

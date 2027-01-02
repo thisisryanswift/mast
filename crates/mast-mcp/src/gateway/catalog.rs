@@ -17,6 +17,7 @@ use super::transport::{
 };
 use super::{McpGateway, McpHttpRequest, McpHttpResponse};
 use crate::endpoint::{service_endpoint, upstream};
+use crate::protocol::{has_valid_mcp_header_schema, sanitize_upstream_rpc_message};
 use crate::sse;
 
 pub(super) const METHOD_NOT_FOUND: i64 = -32601;
@@ -301,6 +302,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         } else if value.get("result").is_none() == value.get("error").is_none() {
             return Err(upstream("Invalid upstream catalog response"));
         } else {
+            sanitize_upstream_rpc_message(&mut value, Some(rpc.method), None)?;
             let rules = self.store.list_policy_rules(&access.grant.id).await?;
             filter_catalogs(&mut value, Some(&access.grant), &rules, req.now_ms)?;
         }
@@ -331,24 +333,27 @@ pub(super) fn tool_list(result: &Value) -> MastResult<Vec<DiscoveredTool>> {
         .and_then(Value::as_array)
         .ok_or_else(|| upstream("Invalid upstream tool catalog"))?;
     let mut names = HashSet::new();
-    tools
-        .iter()
-        .map(|tool| {
-            let name = tool["name"]
-                .as_str()
-                .filter(|name| !name.is_empty() && names.insert(*name))
-                .ok_or_else(|| upstream("Invalid upstream tool name"))?;
-            Ok(DiscoveredTool {
-                name: name.to_owned(),
-                title: tool.get("title").and_then(Value::as_str).map(str::to_owned),
-                description: tool["description"].as_str().map(str::to_owned),
-                input_schema: tool.get("inputSchema").cloned(),
-                output_schema: tool.get("outputSchema").filter(|v| v.is_object()).cloned(),
-                icons: tool.get("icons").filter(|v| v.is_array()).cloned(),
-                annotations: tool_annotations(&tool["annotations"]),
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let name = tool["name"]
+            .as_str()
+            .filter(|name| !name.is_empty() && names.insert(*name))
+            .ok_or_else(|| upstream("Invalid upstream tool name"))?;
+        let input_schema = tool.get("inputSchema").cloned();
+        if !has_valid_mcp_header_schema(input_schema.as_ref()) {
+            continue;
+        }
+        out.push(DiscoveredTool {
+            name: name.to_owned(),
+            title: tool.get("title").and_then(Value::as_str).map(str::to_owned),
+            description: tool["description"].as_str().map(str::to_owned),
+            input_schema,
+            output_schema: tool.get("outputSchema").filter(|v| v.is_object()).cloned(),
+            icons: tool.get("icons").filter(|v| v.is_array()).cloned(),
+            annotations: tool_annotations(&tool["annotations"]),
+        });
+    }
+    Ok(out)
 }
 
 /// Reads each hint on its own, ignoring anything that is not a boolean. `None` without hints.

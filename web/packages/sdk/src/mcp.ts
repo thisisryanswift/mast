@@ -102,41 +102,199 @@ export function isSafeMcpParamSuffix(suffix: string): boolean {
   return !lower.startsWith("mcp-") && !RESERVED_PARAM_SUFFIXES.has(lower);
 }
 
+export type McpHeaderPrimitive = "string" | "boolean" | "integer";
+
+export type McpHeaderBinding = {
+  lowerSuffix: string;
+  headerName: string;
+  path: string[];
+  kind: McpHeaderPrimitive;
+  nullable: boolean;
+};
+
+const MAX_SCHEMA_DEPTH = 32;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function parseHeaderPrimitiveType(typeVal: unknown): { kind: McpHeaderPrimitive; nullable: boolean } | null {
+  const parseOne = (s: unknown): McpHeaderPrimitive | null =>
+    s === "string" || s === "boolean" || s === "integer" ? s : null;
+  if (typeof typeVal === "string") {
+    const kind = parseOne(typeVal);
+    return kind ? { kind, nullable: false } : null;
+  }
+  if (Array.isArray(typeVal) && typeVal.length > 0) {
+    let nullable = false;
+    let found: McpHeaderPrimitive | null = null;
+    for (const item of typeVal) {
+      if (item === "null") {
+        nullable = true;
+        continue;
+      }
+      const prim = parseOne(item);
+      if (!prim) return null;
+      if (found !== null && found !== prim) return null;
+      found = prim;
+    }
+    return found ? { kind: found, nullable } : null;
+  }
+  return null;
+}
+
+function schemaAllowsObjectProperties(typeVal: unknown): boolean {
+  if (typeVal === undefined) return true;
+  if (typeof typeVal === "string") return typeVal === "object";
+  if (Array.isArray(typeVal)) return typeVal.includes("object");
+  return false;
+}
+
+function containsAnyXMcpHeader(node: unknown, depth: number): boolean {
+  if (depth > MAX_SCHEMA_DEPTH) throw new Error("x-mcp-header schema exceeds maximum nesting depth");
+  if (Array.isArray(node)) return node.some((c) => containsAnyXMcpHeader(c, depth + 1));
+  if (!isPlainObject(node)) return false;
+  if ("x-mcp-header" in node) return true;
+  return Object.values(node).some((c) => containsAnyXMcpHeader(c, depth + 1));
+}
+
+function collectHeaderBindings(
+  node: Record<string, unknown>,
+  path: string[],
+  depth: number,
+  seen: Set<string>,
+  out: McpHeaderBinding[],
+): void {
+  if (depth > MAX_SCHEMA_DEPTH) throw new Error("x-mcp-header schema exceeds maximum nesting depth");
+  for (const arrayKey of ["items", "prefixItems"]) {
+    if (arrayKey in node && containsAnyXMcpHeader(node[arrayKey], depth + 1)) {
+      throw new Error("x-mcp-header cannot appear inside array items");
+    }
+  }
+  const rawProps = node.properties;
+  if (!isPlainObject(rawProps)) return;
+  for (const [propName, propSchema] of Object.entries(rawProps)) {
+    if (!isPlainObject(propSchema)) continue;
+    const childPath = [...path, propName];
+    if ("x-mcp-header" in propSchema) {
+      const suffix = propSchema["x-mcp-header"];
+      if (typeof suffix !== "string" || !isSafeMcpParamSuffix(suffix)) {
+        throw new Error("Invalid or reserved x-mcp-header name");
+      }
+      if ("properties" in propSchema || "items" in propSchema || "prefixItems" in propSchema) {
+        throw new Error("x-mcp-header must annotate a primitive leaf property");
+      }
+      const parsedType = parseHeaderPrimitiveType(propSchema.type);
+      if (!parsedType) {
+        throw new Error("x-mcp-header requires string, boolean, or integer type");
+      }
+      const lower = suffix.toLowerCase();
+      if (seen.has(lower)) {
+        throw new Error("Duplicate x-mcp-header name in tool inputSchema");
+      }
+      seen.add(lower);
+      out.push({
+        lowerSuffix: lower,
+        headerName: `Mcp-Param-${suffix}`,
+        path: childPath,
+        kind: parsedType.kind,
+        nullable: parsedType.nullable,
+      });
+      continue;
+    }
+    for (const arrayKey of ["items", "prefixItems"]) {
+      if (arrayKey in propSchema && containsAnyXMcpHeader(propSchema[arrayKey], depth + 1)) {
+        throw new Error("x-mcp-header cannot appear inside array items");
+      }
+    }
+    if ("properties" in propSchema) {
+      if (!schemaAllowsObjectProperties(propSchema.type)) {
+        if (containsAnyXMcpHeader(propSchema, depth + 1)) {
+          throw new Error("Nested x-mcp-header requires an object container property");
+        }
+        continue;
+      }
+      collectHeaderBindings(propSchema, childPath, depth + 1, seen, out);
+    }
+  }
+}
+
+/**
+ * Recursively parse and validate all `x-mcp-header` bindings in a tool `inputSchema`.
+ * Returns `null` when the schema contains a malformed `x-mcp-header` definition (`type: "number"`,
+ * non-primitive type, invalid/reserved header suffix, or case-insensitive collision).
+ */
+export function parseMcpHeaderBindings(
+  inputSchema: Record<string, unknown> | undefined,
+): McpHeaderBinding[] | null {
+  if (!inputSchema) return [];
+  if (!isPlainObject(inputSchema) || "x-mcp-header" in inputSchema) return null;
+  try {
+    const seen = new Set<string>();
+    const bindings: McpHeaderBinding[] = [];
+    collectHeaderBindings(inputSchema, [], 0, seen, bindings);
+    bindings.sort((a, b) => (a.lowerSuffix < b.lowerSuffix ? -1 : a.lowerSuffix > b.lowerSuffix ? 1 : 0));
+    return bindings;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a tool `inputSchema` has only valid `x-mcp-header` definitions (or none). */
+export function hasValidMcpHeaderSchema(inputSchema: Record<string, unknown> | undefined): boolean {
+  return parseMcpHeaderBindings(inputSchema) !== null;
+}
+
 /**
  * Derive outbound `Mcp-Param-<Name>` headers from a tool's `inputSchema` (`x-mcp-header`
- * property annotations) and `tools/call` arguments. Invalid or case-insensitively colliding
- * suffixes and non-scalar argument values are ignored.
+ * property annotations, including nested object paths) and `tools/call` arguments.
+ * Only `string`, `boolean`, and safe `integer` primitives are permitted.
  */
 export function deriveMcpParamHeaders(
   inputSchema: Record<string, unknown> | undefined,
   args: Record<string, unknown>,
 ): Record<string, string> {
-  const rawProps = inputSchema?.properties;
-  if (!rawProps || typeof rawProps !== "object" || Array.isArray(rawProps)) return {};
-  const bindings = new Map<string, { headerName: string; propName: string }>();
-  const collisions = new Set<string>();
-  for (const [propName, propSchema] of Object.entries(rawProps as Record<string, unknown>)) {
-    if (!propSchema || typeof propSchema !== "object" || Array.isArray(propSchema)) continue;
-    const suffix = (propSchema as Record<string, unknown>)["x-mcp-header"];
-    if (typeof suffix !== "string" || !isSafeMcpParamSuffix(suffix)) continue;
-    const lower = suffix.toLowerCase();
-    if (collisions.has(lower)) continue;
-    if (bindings.has(lower)) {
-      bindings.delete(lower);
-      collisions.add(lower);
-      continue;
-    }
-    bindings.set(lower, { headerName: `Mcp-Param-${suffix}`, propName });
-  }
+  const bindings = parseMcpHeaderBindings(inputSchema);
+  if (!bindings || bindings.length === 0) return {};
   const headers: Record<string, string> = {};
-  for (const { headerName, propName } of bindings.values()) {
-    const val = args[propName];
-    if (typeof val === "string") {
-      headers[headerName] = encodeMcpHeaderValue(val);
-    } else if (typeof val === "boolean") {
-      headers[headerName] = val ? "true" : "false";
-    } else if (typeof val === "number" && Number.isFinite(val)) {
-      headers[headerName] = encodeMcpHeaderValue(String(val));
+  for (const binding of bindings) {
+    let cur: unknown = args;
+    let present = true;
+    for (let i = 0; i < binding.path.length; i++) {
+      if (!isPlainObject(cur) || !(binding.path[i]! in cur)) {
+        present = false;
+        break;
+      }
+      const next = cur[binding.path[i]!];
+      if (i + 1 < binding.path.length) {
+        if (next === null || next === undefined) {
+          present = false;
+          break;
+        }
+        if (!isPlainObject(next)) {
+          throw new MastSdkError(400, "validation_error", `Invalid nested object argument for ${binding.headerName}`);
+        }
+        cur = next;
+      } else {
+        cur = next;
+      }
+    }
+    if (!present || cur === undefined || (cur === null && binding.nullable)) continue;
+    if (binding.kind === "string") {
+      if (typeof cur !== "string") {
+        throw new MastSdkError(400, "validation_error", `Expected string argument for ${binding.headerName}`);
+      }
+      headers[binding.headerName] = encodeMcpHeaderValue(cur);
+    } else if (binding.kind === "boolean") {
+      if (typeof cur !== "boolean") {
+        throw new MastSdkError(400, "validation_error", `Expected boolean argument for ${binding.headerName}`);
+      }
+      headers[binding.headerName] = cur ? "true" : "false";
+    } else {
+      if (typeof cur !== "number" || !Number.isSafeInteger(cur)) {
+        throw new MastSdkError(400, "validation_error", `Expected safe integer argument for ${binding.headerName}`);
+      }
+      headers[binding.headerName] = encodeMcpHeaderValue(String(Object.is(cur, -0) ? 0 : cur));
     }
   }
   return headers;

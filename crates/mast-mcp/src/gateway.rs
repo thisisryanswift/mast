@@ -179,7 +179,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await?
         {
             PostResult::Local(mut response) => {
-                finalize_local_rpc_response(&mut response, rpc.method, downstream_version);
+                finalize_local_rpc_response(&mut response, rpc.method, downstream_version)?;
                 if let Some(ver) = downstream_version {
                     set_protocol_header(&mut response.headers, ver);
                 }
@@ -315,9 +315,12 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                             .and_then(|t| t.input_schema)
                     })
                 });
-                if let Err(response) =
-                    validate_incoming_mcp_param_headers(&req.headers, cached_schema.as_ref(), &rpc)
-                {
+                if let Err(response) = validate_incoming_mcp_param_headers(
+                    &req.headers,
+                    cached_schema.as_ref(),
+                    &rpc,
+                    effective_ver,
+                ) {
                     return Ok(response);
                 }
             }
@@ -386,7 +389,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await?;
         match result {
             PostResult::Local(mut response) => {
-                finalize_local_rpc_response(&mut response, rpc.method, effective_ver);
+                finalize_local_rpc_response(&mut response, rpc.method, effective_ver)?;
                 if let Some(ver) = effective_ver {
                     set_protocol_header(&mut response.headers, ver);
                 }

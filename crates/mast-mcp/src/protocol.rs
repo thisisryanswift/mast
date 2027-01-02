@@ -51,6 +51,12 @@ pub const ERR_MISSING_REQUIRED_CAPABILITY: i64 = -32021;
 /// MCP `2026-07-28` JSON-RPC error code when a client requests an unsupported protocol version.
 pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
+/// Standard JSON-RPC 2.0 Invalid params error code.
+pub const ERR_INVALID_PARAMS: i64 = -32602;
+
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+const MAX_SCHEMA_DEPTH: usize = 32;
+
 const BASE64_PREFIX: &str = "=?base64?";
 const BASE64_SUFFIX: &str = "?=";
 
@@ -324,10 +330,14 @@ pub(crate) fn validate_non_post_headers(
 }
 
 /// Validates `MCP-Protocol-Version`, `params._meta["io.modelcontextprotocol/protocolVersion"]`,
-/// `Mcp-Method`, `Mcp-Name`, and `Mcp-Param-*` syntax on a JSON-RPC `POST`.
+/// `params._meta["io.modelcontextprotocol/clientCapabilities"]`, `Mcp-Method`, `Mcp-Name`, and
+/// `Mcp-Param-*` syntax on a JSON-RPC `POST`.
 ///
-/// When the effective version is `2026-07-28`, `MCP-Protocol-Version`, `Mcp-Method`, and (on
-/// `tools/call`, `prompts/get`, `resources/read`) `Mcp-Name` are strictly required (`-32020`).
+/// When the effective version is `2026-07-28`:
+/// - `MCP-Protocol-Version`, `Mcp-Method`, and (on `tools/call`, `prompts/get`, `resources/read`)
+///   `Mcp-Name` are strictly required (`-32020`).
+/// - Matching `params._meta["io.modelcontextprotocol/protocolVersion"]` and an object-valued
+///   `params._meta["io.modelcontextprotocol/clientCapabilities"]` are strictly required (`-32602`).
 pub(crate) fn validate_post_protocol(
     headers: &HeaderMap,
     rpc: &Rpc<'_>,
@@ -345,30 +355,31 @@ pub(crate) fn validate_post_protocol(
         ));
     }
 
-    let meta_ver = match rpc
+    let raw_meta = rpc
         .value()
         .get("params")
         .and_then(Value::as_object)
-        .and_then(|p| p.get("_meta"))
-    {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(meta)) => match meta.get(META_PROTOCOL_VERSION_KEY) {
-            None => None,
-            Some(Value::String(ver)) if is_valid_version_token(ver) => Some(ver.as_str()),
-            Some(_) => {
-                return Err(bad_request_rpc_error(
-                    id,
-                    ERR_HEADER_MISMATCH,
-                    "Invalid _meta protocolVersion",
-                    None,
-                ));
-            }
-        },
+        .and_then(|p| p.get("_meta"));
+    let meta_obj = match raw_meta {
+        None => None,
+        Some(Value::Object(meta)) => Some(meta),
         Some(_) => {
             return Err(bad_request_rpc_error(
                 id,
-                ERR_HEADER_MISMATCH,
+                ERR_INVALID_PARAMS,
                 "MCP params._meta must be an object",
+                None,
+            ));
+        }
+    };
+    let meta_ver = match meta_obj.and_then(|meta| meta.get(META_PROTOCOL_VERSION_KEY)) {
+        None => None,
+        Some(Value::String(ver)) if is_valid_version_token(ver) => Some(ver.as_str()),
+        Some(_) => {
+            return Err(bad_request_rpc_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid _meta protocolVersion",
                 None,
             ));
         }
@@ -483,111 +494,407 @@ pub(crate) fn validate_post_protocol(
                 None,
             ));
         }
+        if meta_ver != Some(LATEST_MCP_PROTOCOL_VERSION) {
+            return Err(bad_request_rpc_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "Missing required _meta protocolVersion",
+                None,
+            ));
+        }
+        let has_client_caps_obj = meta_obj
+            .and_then(|meta| meta.get(META_CLIENT_CAPABILITIES_KEY))
+            .is_some_and(Value::is_object);
+        if !has_client_caps_obj {
+            return Err(bad_request_rpc_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "Missing required _meta clientCapabilities object",
+                None,
+            ));
+        }
     }
 
     Ok(effective)
 }
 
-/// Extracts `(lower_header_suffix -> (HeaderName, arg_property_name))` mappings from a tool's
-/// `inputSchema` (`x-mcp-header` annotations). Invalid or case-insensitively colliding suffixes
-/// are excluded so untrusted schemas cannot inject malformed or ambiguous headers.
-fn schema_mcp_header_bindings(input_schema: &Value) -> BTreeMap<String, (HeaderName, String)> {
-    let Some(props) = input_schema.get("properties").and_then(Value::as_object) else {
-        return BTreeMap::new();
-    };
-    let mut bindings = BTreeMap::new();
-    let mut collisions = HashSet::new();
-    for (prop_name, prop_schema) in props {
-        let Some(suffix) = prop_schema.get("x-mcp-header").and_then(Value::as_str) else {
-            continue;
-        };
-        if !is_safe_mcp_param_suffix(suffix) {
-            continue;
-        }
-        let lower = suffix.to_ascii_lowercase();
-        if collisions.contains(&lower) {
-            continue;
-        }
-        let full = format!("Mcp-Param-{suffix}");
-        let Ok(hdr_name) = HeaderName::from_bytes(full.as_bytes()) else {
-            continue;
-        };
-        if bindings.contains_key(&lower) {
-            bindings.remove(&lower);
-            collisions.insert(lower);
-            continue;
-        }
-        bindings.insert(lower, (hdr_name, prop_name.clone()));
-    }
-    bindings
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpHeaderPrimitive {
+    String,
+    Boolean,
+    Integer,
 }
 
-fn scalar_arg_to_header_string(val: &Value) -> Option<String> {
-    match val {
-        Value::String(s) => Some(s.clone()),
-        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Null | Value::Array(_) | Value::Object(_) => None,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct McpHeaderBinding {
+    lower_suffix: String,
+    header_name: HeaderName,
+    path: Vec<String>,
+    kind: McpHeaderPrimitive,
+    nullable: bool,
+    required_from_root: bool,
+}
+
+fn parse_header_primitive_type(
+    type_val: Option<&Value>,
+) -> Result<(McpHeaderPrimitive, bool), &'static str> {
+    let parse_one = |s: &str| match s {
+        "string" => Some(McpHeaderPrimitive::String),
+        "boolean" => Some(McpHeaderPrimitive::Boolean),
+        "integer" => Some(McpHeaderPrimitive::Integer),
+        _ => None,
+    };
+    match type_val {
+        Some(Value::String(s)) => parse_one(s)
+            .map(|k| (k, false))
+            .ok_or("x-mcp-header requires string, boolean, or integer type"),
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            let mut nullable = false;
+            let mut found: Option<McpHeaderPrimitive> = None;
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err("Invalid x-mcp-header type array");
+                };
+                if s == "null" {
+                    nullable = true;
+                    continue;
+                }
+                let Some(prim) = parse_one(s) else {
+                    return Err("x-mcp-header requires string, boolean, or integer type");
+                };
+                if found.replace(prim).is_some_and(|prev| prev != prim) {
+                    return Err("Ambiguous x-mcp-header type union");
+                }
+            }
+            found
+                .map(|k| (k, nullable))
+                .ok_or("x-mcp-header requires string, boolean, or integer type")
+        }
+        _ => Err("x-mcp-header requires string, boolean, or integer type"),
     }
+}
+
+fn schema_allows_object_properties(type_val: Option<&Value>) -> bool {
+    match type_val {
+        None => true,
+        Some(Value::String(s)) => s == "object",
+        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some("object")),
+        _ => false,
+    }
+}
+
+fn contains_any_x_mcp_header(node: &Value, depth: usize) -> Result<bool, &'static str> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err("x-mcp-header schema exceeds maximum nesting depth");
+    }
+    match node {
+        Value::Object(obj) => {
+            if obj.contains_key("x-mcp-header") {
+                return Ok(true);
+            }
+            for child in obj.values() {
+                if contains_any_x_mcp_header(child, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if contains_any_x_mcp_header(child, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn collect_mcp_header_bindings(
+    node: &Map<String, Value>,
+    path: &[String],
+    parent_required: bool,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<McpHeaderBinding>,
+) -> Result<(), &'static str> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err("x-mcp-header schema exceeds maximum nesting depth");
+    }
+    for array_key in ["items", "prefixItems"] {
+        if let Some(items) = node.get(array_key)
+            && contains_any_x_mcp_header(items, depth + 1)?
+        {
+            return Err("x-mcp-header cannot appear inside array items");
+        }
+    }
+    let req_set: HashSet<&str> = node
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    let Some(props) = node.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (prop_name, prop_schema) in props {
+        let Some(prop_obj) = prop_schema.as_object() else {
+            continue;
+        };
+        let prop_required = parent_required && req_set.contains(prop_name.as_str());
+        let mut child_path = path.to_vec();
+        child_path.push(prop_name.clone());
+
+        if let Some(raw_header) = prop_obj.get("x-mcp-header") {
+            let Some(suffix) = raw_header.as_str() else {
+                return Err("Invalid x-mcp-header annotation");
+            };
+            if !is_safe_mcp_param_suffix(suffix) {
+                return Err("Invalid or reserved x-mcp-header name");
+            }
+            if prop_obj.contains_key("properties")
+                || prop_obj.contains_key("items")
+                || prop_obj.contains_key("prefixItems")
+            {
+                return Err("x-mcp-header must annotate a primitive leaf property");
+            }
+            let (kind, nullable) = parse_header_primitive_type(prop_obj.get("type"))?;
+            let lower = suffix.to_ascii_lowercase();
+            if !seen.insert(lower.clone()) {
+                return Err("Duplicate x-mcp-header name in tool inputSchema");
+            }
+            let full = format!("Mcp-Param-{suffix}");
+            let hdr_name =
+                HeaderName::from_bytes(full.as_bytes()).map_err(|_| "Invalid x-mcp-header name")?;
+            out.push(McpHeaderBinding {
+                lower_suffix: lower,
+                header_name: hdr_name,
+                path: child_path,
+                kind,
+                nullable,
+                required_from_root: prop_required,
+            });
+            continue;
+        }
+
+        for array_key in ["items", "prefixItems"] {
+            if let Some(items) = prop_obj.get(array_key)
+                && contains_any_x_mcp_header(items, depth + 1)?
+            {
+                return Err("x-mcp-header cannot appear inside array items");
+            }
+        }
+        if prop_obj.contains_key("properties") {
+            if !schema_allows_object_properties(prop_obj.get("type")) {
+                if contains_any_x_mcp_header(prop_schema, depth + 1)? {
+                    return Err("Nested x-mcp-header requires an object container property");
+                }
+                continue;
+            }
+            collect_mcp_header_bindings(
+                prop_obj,
+                &child_path,
+                prop_required,
+                depth + 1,
+                seen,
+                out,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Recursively extracts and validates all `x-mcp-header` bindings from a tool's `inputSchema`.
+/// Fails closed if any `x-mcp-header` uses an invalid/reserved suffix, a non-primitive or floating
+/// `number` type, or case-insensitively collides with another binding in the same tool schema.
+fn parse_mcp_header_bindings(input_schema: &Value) -> Result<Vec<McpHeaderBinding>, &'static str> {
+    let Some(root) = input_schema.as_object() else {
+        return Ok(Vec::new());
+    };
+    if root.contains_key("x-mcp-header") {
+        return Err("x-mcp-header cannot appear on the root tool inputSchema");
+    }
+    let mut seen = HashSet::new();
+    let mut bindings = Vec::new();
+    collect_mcp_header_bindings(root, &[], true, 0, &mut seen, &mut bindings)?;
+    bindings.sort_by(|a, b| a.lower_suffix.cmp(&b.lower_suffix));
+    Ok(bindings)
+}
+
+/// Returns `false` when a tool's `inputSchema` contains a malformed `x-mcp-header` definition
+/// (such as `type: "number"`, `type: "object"`, an invalid/reserved header suffix, or a
+/// case-insensitive duplicate), so `tools/list` excludes the malformed tool definition.
+pub fn has_valid_mcp_header_schema(input_schema: Option<&Value>) -> bool {
+    input_schema.is_none_or(|schema| parse_mcp_header_bindings(schema).is_ok())
+}
+
+enum HeaderArgState {
+    Absent,
+    Present(String),
+    InvalidType,
+}
+
+fn lookup_header_arg(arguments: Option<&Value>, binding: &McpHeaderBinding) -> HeaderArgState {
+    let Some(mut cur) = arguments else {
+        return HeaderArgState::Absent;
+    };
+    if cur.is_null() {
+        return HeaderArgState::Absent;
+    }
+    for (idx, seg) in binding.path.iter().enumerate() {
+        let is_last = idx + 1 == binding.path.len();
+        let Some(obj) = cur.as_object() else {
+            return HeaderArgState::InvalidType;
+        };
+        let Some(next) = obj.get(seg) else {
+            return HeaderArgState::Absent;
+        };
+        if !is_last {
+            if next.is_null() {
+                return HeaderArgState::Absent;
+            }
+            cur = next;
+            continue;
+        }
+        if next.is_null() {
+            return if binding.nullable {
+                HeaderArgState::Absent
+            } else {
+                HeaderArgState::InvalidType
+            };
+        }
+        return match binding.kind {
+            McpHeaderPrimitive::String => match next.as_str() {
+                Some(s) => HeaderArgState::Present(s.to_owned()),
+                None => HeaderArgState::InvalidType,
+            },
+            McpHeaderPrimitive::Boolean => match next.as_bool() {
+                Some(b) => HeaderArgState::Present(if b { "true" } else { "false" }.to_owned()),
+                None => HeaderArgState::InvalidType,
+            },
+            McpHeaderPrimitive::Integer => match next.as_i64() {
+                Some(n) if (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) => {
+                    HeaderArgState::Present(n.to_string())
+                }
+                _ => HeaderArgState::InvalidType,
+            },
+        };
+    }
+    HeaderArgState::Absent
 }
 
 /// Derives outbound `Mcp-Param-<Name>` headers from a tool's cached `inputSchema` and the
-/// inspected `tools/call` `arguments` object.
+/// inspected `tools/call` `arguments` object (supporting nested object paths and strict
+/// `string`/`boolean`/safe-`integer` primitives).
 pub fn derive_mcp_param_headers(
     input_schema: &Value,
     arguments: &Value,
 ) -> Vec<(HeaderName, HeaderValue)> {
-    let Some(args) = arguments.as_object() else {
+    let Ok(bindings) = parse_mcp_header_bindings(input_schema) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (_lower, (hdr_name, prop_name)) in schema_mcp_header_bindings(input_schema) {
-        if let Some(val) = args.get(&prop_name).and_then(scalar_arg_to_header_string) {
-            out.push((hdr_name, encode_mcp_name(&val)));
+    for binding in bindings {
+        if let HeaderArgState::Present(val) = lookup_header_arg(Some(arguments), &binding) {
+            out.push((binding.header_name, encode_mcp_name(&val)));
         }
     }
     out
 }
 
-/// When a downstream client sends `Mcp-Param-*` headers on `tools/call` and MAST has the tool's
-/// cached `inputSchema`, verifies that every supplied `Mcp-Param-*` header matches a declared
-/// `x-mcp-header` argument value (`-32020` on mismatch).
+/// Validates incoming `Mcp-Param-*` headers on `tools/call` against the cached tool `inputSchema`
+/// and inspected `arguments`:
+/// - On `2026-07-28` ingress, every present (or root-required) `x-mcp-header`-bound argument MUST
+///   have a matching `Mcp-Param-<Name>` header (`-32020` when missing or mismatched).
+/// - On all versions, any supplied `Mcp-Param-*` header must correspond to a declared binding and
+///   match the inspected argument value (`-32020` on undeclared, omitted-arg, or mismatched values).
 pub(crate) fn validate_incoming_mcp_param_headers(
     headers: &HeaderMap,
     input_schema: Option<&Value>,
     rpc: &Rpc<'_>,
+    effective_ver: Option<&str>,
 ) -> Result<(), McpHttpResponse> {
     let id = rpc.id();
     let incoming = parse_incoming_mcp_param_headers(headers, id)?;
-    if incoming.is_empty() {
-        return Ok(());
-    }
+    let is_modern = effective_ver == Some(LATEST_MCP_PROTOCOL_VERSION);
     let Some(schema) = input_schema else {
         return Ok(());
     };
-    let bindings = schema_mcp_header_bindings(schema);
-    let args = rpc
-        .value()
-        .get("params")
-        .and_then(|p| p.get("arguments"))
-        .and_then(Value::as_object);
-    for (lower_suffix, header_val) in incoming {
-        let Some((_hdr_name, prop_name)) = bindings.get(&lower_suffix) else {
+    let bindings = parse_mcp_header_bindings(schema)
+        .map_err(|msg| bad_request_rpc_error(id, ERR_INVALID_PARAMS, msg, None))?;
+    let args = rpc.value().get("params").and_then(|p| p.get("arguments"));
+    let mut declared_lowers = HashSet::with_capacity(bindings.len());
+
+    for binding in &bindings {
+        declared_lowers.insert(binding.lower_suffix.as_str());
+        let supplied = incoming.get(&binding.lower_suffix);
+        match lookup_header_arg(args, binding) {
+            HeaderArgState::Present(expected) => {
+                if is_modern && supplied.is_none() {
+                    return Err(bad_request_rpc_error(
+                        id,
+                        ERR_HEADER_MISMATCH,
+                        "Missing required Mcp-Param header for tools/call argument",
+                        None,
+                    ));
+                }
+                if let Some(actual) = supplied
+                    && actual != &expected
+                {
+                    return Err(bad_request_rpc_error(
+                        id,
+                        ERR_HEADER_MISMATCH,
+                        "Mcp-Param header does not match tools/call argument",
+                        None,
+                    ));
+                }
+            }
+            HeaderArgState::Absent => {
+                if supplied.is_some() {
+                    return Err(bad_request_rpc_error(
+                        id,
+                        ERR_HEADER_MISMATCH,
+                        "Mcp-Param header supplied for omitted tools/call argument",
+                        None,
+                    ));
+                }
+                if is_modern && binding.required_from_root {
+                    return Err(bad_request_rpc_error(
+                        id,
+                        ERR_HEADER_MISMATCH,
+                        "Missing required Mcp-Param header",
+                        None,
+                    ));
+                }
+            }
+            HeaderArgState::InvalidType => {
+                if supplied.is_some() {
+                    return Err(bad_request_rpc_error(
+                        id,
+                        ERR_HEADER_MISMATCH,
+                        "Mcp-Param header does not match tools/call argument",
+                        None,
+                    ));
+                }
+                if is_modern {
+                    return Err(bad_request_rpc_error(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Invalid argument value for x-mcp-header parameter",
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
+    for lower_suffix in incoming.keys() {
+        if !declared_lowers.contains(lower_suffix.as_str()) {
             return Err(bad_request_rpc_error(
                 id,
                 ERR_HEADER_MISMATCH,
                 "Undeclared Mcp-Param header for tool schema",
-                None,
-            ));
-        };
-        let expected = args
-            .and_then(|a| a.get(prop_name))
-            .and_then(scalar_arg_to_header_string);
-        if expected.as_deref() != Some(header_val.as_str()) {
-            return Err(bad_request_rpc_error(
-                id,
-                ERR_HEADER_MISMATCH,
-                "Mcp-Param header does not match tools/call argument",
                 None,
             ));
         }
@@ -811,26 +1118,26 @@ pub(crate) fn sanitize_upstream_rpc_message(
     Ok(())
 }
 
-/// Stamps required `2026-07-28` fields (`resultType: "complete"`, plus `cacheScope: "private"` and
-/// `ttlMs: 0` on list/read/discover results) onto a locally constructed JSON-RPC response, and
-/// clamps any upstream `cacheScope` / `ttlMs` on all protocol versions.
+/// Sanitizes and stamps required `2026-07-28` fields (`resultType: "complete"`, plus
+/// `cacheScope: "private"` and `ttlMs: 0` on list/read/discover results) onto a JSON-RPC response,
+/// propagating fail-closed errors if an upstream-derived body carries `input_required` or
+/// unsupported server-to-client requests.
 pub(crate) fn finalize_local_rpc_response(
     response: &mut McpHttpResponse,
     method: &str,
     reply_version: Option<&str>,
-) {
+) -> MastResult<()> {
     let McpResponseBody::Bytes(bytes) = &response.body else {
-        return;
+        return Ok(());
     };
-    if bytes.is_empty() {
-        return;
+    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
     }
-    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
-        return;
-    };
-    if sanitize_upstream_rpc_message(&mut value, Some(method), reply_version).is_ok() {
-        response.body = McpResponseBody::Bytes(value.to_string().into());
-    }
+    let mut value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| upstream("Invalid upstream JSON-RPC response"))?;
+    sanitize_upstream_rpc_message(&mut value, Some(method), reply_version)?;
+    response.body = McpResponseBody::Bytes(value.to_string().into());
+    Ok(())
 }
 
 /// Filters advertised server capabilities to only the capabilities MAST safely brokers.
@@ -959,31 +1266,31 @@ mod tests {
     }
 
     #[test]
-    fn derive_mcp_param_headers_validates_suffixes_and_encodes_primitives() {
+    fn derive_mcp_param_headers_validates_nested_paths_primitives_and_malformed_schemas() {
         let schema = json!({
             "type": "object",
             "properties": {
                 "region": { "type": "string", "x-mcp-header": "Region" },
-                "city": { "type": "string", "x-mcp-header": "City" },
-                "count": { "type": "integer", "x-mcp-header": "Count" },
-                "dry": { "type": "boolean", "x-mcp-header": "Dry-Run" },
-                "bad_space": { "type": "string", "x-mcp-header": "Bad Header" },
-                "bad_colon": { "type": "string", "x-mcp-header": "Bad:Header" },
-                "dup_a": { "type": "string", "x-mcp-header": "Tenant" },
-                "dup_b": { "type": "string", "x-mcp-header": "tenant" },
-                "nested": { "type": "object", "x-mcp-header": "Nested" }
+                "loc": {
+                    "type": "object",
+                    "properties": {
+                        "city": { "type": "string", "x-mcp-header": "City" }
+                    }
+                },
+                "options": {
+                    "type": "object",
+                    "properties": {
+                        "count": { "type": "integer", "x-mcp-header": "Count" },
+                        "dry": { "type": "boolean", "x-mcp-header": "Dry-Run" }
+                    }
+                }
             }
         });
+        assert!(has_valid_mcp_header_schema(Some(&schema)));
         let args = json!({
             "region": "us-west1",
-            "city": "Zürich",
-            "count": 3,
-            "dry": true,
-            "bad_space": "x",
-            "bad_colon": "x",
-            "dup_a": "t1",
-            "dup_b": "t2",
-            "nested": { "k": "v" }
+            "loc": { "city": "Zürich" },
+            "options": { "count": 3, "dry": true }
         });
         let derived = derive_mcp_param_headers(&schema, &args);
         let pairs: Vec<(String, String)> = derived
@@ -1002,5 +1309,46 @@ mod tests {
                 ("mcp-param-region".to_owned(), "us-west1".to_owned()),
             ]
         );
+
+        // Floating-point numbers on an `integer` header property are never emitted.
+        let float_args = json!({
+            "region": "us-west1",
+            "options": { "count": 3.5 }
+        });
+        let float_pairs: Vec<String> = derive_mcp_param_headers(&schema, &float_args)
+            .into_iter()
+            .map(|(k, _)| k.as_str().to_owned())
+            .collect();
+        assert_eq!(float_pairs, vec!["mcp-param-region".to_owned()]);
+
+        // Malformed `x-mcp-header` schemas (`number` float type, `object` type, bad/reserved suffix,
+        // case-insensitive collision, or array items) fail `has_valid_mcp_header_schema`.
+        for bad_schema in [
+            json!({"type": "object", "properties": {"score": {"type": "number", "x-mcp-header": "Score"}}}),
+            json!({"type": "object", "properties": {"nested": {"type": "object", "x-mcp-header": "Nested"}}}),
+            json!({"type": "object", "properties": {"bad": {"type": "string", "x-mcp-header": "Bad Header"}}}),
+            json!({"type": "object", "properties": {"bad": {"type": "string", "x-mcp-header": "Bad:Header"}}}),
+            json!({"type": "object", "properties": {"auth": {"type": "string", "x-mcp-header": "Authorization"}}}),
+            json!({"type": "object", "properties": {"mcp": {"type": "string", "x-mcp-header": "Mcp-Name"}}}),
+            json!({
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string", "x-mcp-header": "Tenant"},
+                    "b": {"type": "string", "x-mcp-header": "tenant"}
+                }
+            }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "arr": {"type": "array", "items": {"type": "string", "x-mcp-header": "Item"}}
+                }
+            }),
+        ] {
+            assert!(
+                !has_valid_mcp_header_schema(Some(&bad_schema)),
+                "{bad_schema}"
+            );
+            assert!(derive_mcp_param_headers(&bad_schema, &json!({})).is_empty());
+        }
     }
 }

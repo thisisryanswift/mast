@@ -103,6 +103,12 @@ const EXTRA_MUTATION_WORDS: &[&str] = &[
     "react",
     "schedule",
     "rerun",
+    "push",
+    "fork",
+    "dismiss",
+    "star",
+    "unstar",
+    "manage",
 ];
 
 fn strip_service_prefix<'a>(raw: &'a str, prefixes: &[&str]) -> &'a str {
@@ -172,6 +178,10 @@ fn fallback_tier(assessment: &ToolAssessment) -> CuratedTier {
 // GitHub
 // ---------------------------------------------------------------------------
 
+const GITHUB_ROUTINE_ASK_VERBS: &[&str] = &[
+    "push", "fork", "request", "dismiss", "star", "unstar", "manage", "watch", "unwatch",
+];
+
 fn classify_github(raw_name: &str, assessment: &ToolAssessment) -> CuratedTier {
     let stripped = strip_service_prefix(raw_name, &["github", "gh"]);
     let name = Name::parse(stripped);
@@ -221,14 +231,16 @@ fn classify_github(raw_name: &str, assessment: &ToolAssessment) -> CuratedTier {
     // Cancelling or rerunning a GitHub Actions workflow run and standard file/review writes are
     // routine dev operations (`Ask`), evaluated BEFORE any annotation-only `readOnlyHint: true`
     // fallback so spoofed annotations on known writes never become `Allow`.
-    if matches!(
-        words.as_slice(),
-        ["cancel", "workflow", "run"]
-            | ["rerun", "workflow", "run"]
-            | ["rerun", "failed", "jobs"]
-            | ["create", "or", "update", "file"]
-            | ["create", "and", "submit", "pull", "request", "review"]
-    ) {
+    if (!explicit_github_read && action_is(&name, GITHUB_ROUTINE_ASK_VERBS))
+        || matches!(
+            words.as_slice(),
+            ["cancel", "workflow", "run"]
+                | ["rerun", "workflow", "run"]
+                | ["rerun", "failed", "jobs"]
+                | ["create", "or", "update", "file"]
+                | ["create", "and", "submit", "pull", "request", "review"]
+        )
+    {
         return routine_write_tier(assessment);
     }
 
@@ -408,6 +420,7 @@ const GOOGLE_ROUTINE_ASK_VERBS: &[&str] = &[
     "reopen",
     "respond",
     "quick",
+    "manage",
 ];
 
 fn classify_google_workspace(raw_name: &str, assessment: &ToolAssessment) -> CuratedTier {

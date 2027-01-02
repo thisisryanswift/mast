@@ -403,14 +403,54 @@ describe("MastAgentClient — MCP", () => {
                   inputSchema: {
                     type: "object",
                     properties: {
-                      region: { type: "string", "x-mcp-header": "Region" },
+                      loc: {
+                        type: "object",
+                        properties: {
+                          zone: { type: "string", "x-mcp-header": "Zone" },
+                        },
+                      },
+                      options: {
+                        type: "object",
+                        properties: {
+                          region: { type: "string", "x-mcp-header": "Region" },
+                          retries: { type: "integer", "x-mcp-header": "Retries" },
+                        },
+                      },
                       dry_run: { type: "boolean", "x-mcp-header": "Dry-Run" },
-                      evil_auth: { type: "string", "x-mcp-header": "Authorization" },
-                      evil_mcp: { type: "string", "x-mcp-header": "Mcp-Name" },
                     },
                   },
                   outputSchema: { type: "object" },
                   icons: [{ src: "https://example.com/icon.svg", mimeType: "image/svg+xml" }],
+                },
+                // Malformed `x-mcp-header` definitions (`type: "number"`, reserved suffix, collision)
+                // MUST be excluded by `mcpListTools` rather than exposed or emitting float headers!
+                {
+                  name: "gh__bad_float_header",
+                  inputSchema: {
+                    type: "object",
+                    properties: {
+                      score: { type: "number", "x-mcp-header": "Score" },
+                    },
+                  },
+                },
+                {
+                  name: "gh__bad_reserved_header",
+                  inputSchema: {
+                    type: "object",
+                    properties: {
+                      evil_auth: { type: "string", "x-mcp-header": "Authorization" },
+                    },
+                  },
+                },
+                {
+                  name: "gh__bad_duplicate_header",
+                  inputSchema: {
+                    type: "object",
+                    properties: {
+                      a: { type: "string", "x-mcp-header": "Tenant" },
+                      b: { type: "string", "x-mcp-header": "tenant" },
+                    },
+                  },
                 },
               ],
             },
@@ -431,28 +471,75 @@ describe("MastAgentClient — MCP", () => {
 
     const c = client(fetch);
     const tools = await c.mcpListTools("/mcp/bundles/dev");
+    expect(tools.map((t) => t.name)).toEqual(["gh__deploy_zürich"]);
     expect(tools[0]).toMatchObject({ name: "gh__deploy_zürich", title: "Deploy Zürich" });
     const out = await c.mcpCall("/mcp/bundles/dev", "gh__deploy_zürich", {
-      region: "zürich-1",
+      loc: { zone: "ch-zh-1a" },
+      options: { region: "zürich-1", retries: 3 },
       dry_run: true,
-      evil_auth: "stolen",
-      evil_mcp: "smuggle",
     });
     expect(out.status).toBe("ok");
+
+    // Non-integer float on an `integer` x-mcp-header argument fails closed before sending!
+    await expect(
+      c.mcpCall("/mcp/bundles/dev", "gh__deploy_zürich", {
+        options: { retries: 3.5 },
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "validation_error" });
 
     expect(calls.map((x) => x.body?.method)).toEqual(["server/discover", "tools/list", "tools/call"]);
     expect(calls[2]!.headers.get("mcp-session-id")).toBeNull();
     expect(calls[2]!.headers.get("mcp-method")).toBe("tools/call");
     expect(calls[2]!.headers.get("mcp-name")).toBe(encodeMcpHeaderValue("gh__deploy_zürich"));
     expect(calls[2]!.headers.get("mcp-name")).toMatch(/^=\?base64\?.+\?=$/);
+    expect(calls[2]!.headers.get("mcp-param-zone")).toBe("ch-zh-1a");
     expect(calls[2]!.headers.get("mcp-param-region")).toBe(encodeMcpHeaderValue("zürich-1"));
+    expect(calls[2]!.headers.get("mcp-param-retries")).toBe("3");
     expect(calls[2]!.headers.get("mcp-param-dry-run")).toBe("true");
-    expect(calls[2]!.headers.get("mcp-param-authorization")).toBeNull();
-    expect(calls[2]!.headers.get("mcp-param-mcp-name")).toBeNull();
     expect((calls[2]!.body?.params as { _meta?: Record<string, unknown> })?._meta).toEqual({
       "io.modelcontextprotocol/protocolVersion": "2026-07-28",
       "io.modelcontextprotocol/clientCapabilities": {},
     });
+  });
+
+  it("settles promptly without stalling when server/discover returns an oversized >64 KiB HTTP 400 stream", async () => {
+    let discoverCancelled = false;
+    const calls: string[] = [];
+    const fetch = vi.fn<FetchLike>(async (_url, init = {}) => {
+      const body = JSON.parse(init.body as string) as { id?: number; method: string };
+      calls.push(body.method);
+      if (body.method === "server/discover") {
+        // 65,537 bytes pushed first, then an open stream that never closes unless cancelled:
+        // cloning `res` and leaving the original branch unread would hang forever.
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(65_537).fill(0x78));
+          },
+          cancel() {
+            discoverCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 400,
+          statusText: "Bad Request",
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      if (body.method === "initialize") {
+        return json(
+          200,
+          { jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: {} } },
+          { "mcp-session-id": "sess-after-oversized-400" },
+        );
+      }
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      return json(200, { jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "list_repos" }] } });
+    });
+
+    const tools = await client(fetch).mcpListTools("/mcp/personal/github");
+    expect(discoverCancelled).toBe(true);
+    expect(tools.map((t) => t.name)).toEqual(["list_repos"]);
+    expect(calls).toEqual(["server/discover", "initialize", "notifications/initialized", "tools/list"]);
   });
 
   it("fails closed when server negotiates an unsupported protocol version, returns REST 404 on discovery, or returns input_required elicitation", async () => {

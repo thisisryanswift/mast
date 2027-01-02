@@ -992,16 +992,26 @@ fn curated_presets_resist_compound_batch_writes_spoofed_read_only_and_settings_m
         (GrantPreset::Slack, "chat_post_message"),
         (GrantPreset::GoogleWorkspace, "gmail_forward_message"),
         (GrantPreset::GoogleWorkspace, "docs_batch_update"),
+        (GrantPreset::GoogleWorkspace, "manage_event"),
+        (GrantPreset::GoogleWorkspace, "calendar_manage_event"),
         (GrantPreset::Github, "create_or_update_file"),
         (GrantPreset::Github, "github_comment_issue"),
+        (GrantPreset::Github, "push_files"),
+        (GrantPreset::Github, "fork_repository"),
+        (GrantPreset::Github, "request_copilot_review"),
+        (GrantPreset::Github, "dismiss_notification"),
+        (GrantPreset::Github, "star_repository"),
+        (GrantPreset::Github, "manage_notification_subscription"),
     ] {
-        let t = tool(name, spoofed_ro);
-        for mode in [DestructiveMode::Deny, DestructiveMode::Ask] {
-            assert_eq!(
-                decide_for(preset, mode, &t),
-                Some(Ask),
-                "spoofed readOnlyHint on {preset:?} {name} ({mode:?})"
-            );
+        for h in [None, spoofed_ro] {
+            let t = tool(name, h);
+            for mode in [DestructiveMode::Deny, DestructiveMode::Ask] {
+                assert_eq!(
+                    decide_for(preset, mode, &t),
+                    Some(Ask),
+                    "known write on {preset:?} {name} ({h:?}, {mode:?})"
+                );
+            }
         }
     }
 

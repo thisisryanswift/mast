@@ -14,8 +14,9 @@ use crate::gateway::{
 };
 use crate::protocol::{
     LATEST_MCP_PROTOCOL_VERSION, discover_result, finalize_local_rpc_response,
-    method_not_allowed_response, negotiate_initialize_version, sanitize_downstream_request,
-    set_protocol_header, validate_incoming_mcp_param_headers, validate_post_protocol,
+    has_valid_mcp_header_schema, method_not_allowed_response, negotiate_initialize_version,
+    sanitize_downstream_request, set_protocol_header, validate_incoming_mcp_param_headers,
+    validate_post_protocol,
 };
 
 const TOOL_SEPARATOR: &str = "__";
@@ -170,7 +171,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                         "mast_error": "bundle_tool_not_found",
                         "reason": reason,
                     }));
-                    finalize_local_rpc_response(&mut refusal, rpc.method, effective_ver);
+                    finalize_local_rpc_response(&mut refusal, rpc.method, effective_ver)?;
                     if let Some(ver) = effective_ver {
                         set_protocol_header(&mut refusal.headers, ver);
                     }
@@ -187,6 +188,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                         &req.headers,
                         cached_schema.as_ref(),
                         &rpc,
+                        effective_ver,
                     ) {
                         return Ok(response);
                     }
@@ -219,7 +221,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
             "ping" | "notifications/initialized" => rpc.respond(json!({})),
             _ => unreachable!("validated MCP method"),
         };
-        finalize_local_rpc_response(&mut response, rpc.method, effective_ver);
+        finalize_local_rpc_response(&mut response, rpc.method, effective_ver)?;
         if response.status.is_success()
             && let Some(ver) = effective_ver
         {
@@ -286,7 +288,9 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
             };
             let rules = self.store.list_policy_rules(&grant.id).await?;
             for tool in filter_tools_for_grant(&tools, Some(&grant), &rules, now) {
-                if is_reserved_tool_name(&tool.name) {
+                if is_reserved_tool_name(&tool.name)
+                    || !has_valid_mcp_header_schema(tool.input_schema.as_ref())
+                {
                     continue;
                 }
                 let mut tool_json = json!({

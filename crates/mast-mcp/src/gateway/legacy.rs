@@ -164,7 +164,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await?
         {
             PostResult::Local(mut response) => {
-                finalize_local_rpc_response(&mut response, rpc.method, None);
+                finalize_local_rpc_response(&mut response, rpc.method, None)?;
                 Ok(response)
             }
             PostResult::Upstream(response) => {
