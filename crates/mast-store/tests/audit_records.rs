@@ -291,8 +291,6 @@ async fn signed_live_and_archive_checkpoints_enforce_admin_rbac_and_prevent_unsi
     s.create_user(&member).await.unwrap();
 
     let first = s.append_audit_event(audit_event("first")).await.unwrap();
-    let second = s.append_audit_event(audit_event("second")).await.unwrap();
-    let third = s.append_audit_event(audit_event("third")).await.unwrap();
 
     let sig = AuditCheckpointSignature {
         suite_id: AuditSignatureSuiteId::Ed25519MlDsa65V1,
@@ -307,43 +305,47 @@ async fn signed_live_and_archive_checkpoints_enforce_admin_rbac_and_prevent_unsi
         signature: sig.clone(),
     };
 
-    // Non-admin User is rejected under BEGIN IMMEDIATE.
+    // Non-admin User is rejected under BEGIN IMMEDIATE, recording neither checkpoint nor event.
     let err = s
         .record_live_audit_checkpoint(Some(&member.id), &live_first)
         .await
         .unwrap_err();
     assert!(matches!(err, MastError::Forbidden(_)));
+    assert!(s.latest_live_audit_checkpoint().await.unwrap().is_none());
+    assert_eq!(s.list_all_audit_events_ordered().await.unwrap().len(), 1);
 
-    // Admin User and offline (None) calls succeed; mismatched event_hash is rejected.
+    // Mismatched event_hash is rejected for both Admin and offline calls.
     let bad_hash = LiveAuditCheckpoint {
         seq: first.seq,
         event_hash: vec![0; 64],
         signature: sig.clone(),
     };
-    assert!(
-        s.record_live_audit_checkpoint(None, &bad_hash)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        s.record_live_audit_checkpoint(Some(&admin.id), &bad_hash)
+            .await,
+        Err(MastError::Conflict(_))
+    ));
+    assert!(matches!(
+        s.record_live_audit_checkpoint(None, &bad_hash).await,
+        Err(MastError::Conflict(_))
+    ));
 
+    // Fresh-head Admin checkpoint succeeds and atomically appends `audit.checkpoint_signed` at `seq + 1` (seq 2).
     s.record_live_audit_checkpoint(Some(&admin.id), &live_first)
         .await
         .unwrap();
-    // Admin checkpointing atomically appends `audit.checkpoint_signed` in the same transaction.
     let post_admin_events = s.list_all_audit_events_ordered().await.unwrap();
-    assert_eq!(post_admin_events.len(), 4);
-    assert_eq!(post_admin_events[3].event_type, "audit.checkpoint_signed");
-    assert_eq!(post_admin_events[3].actor_kind, ActorKind::User);
-    assert_eq!(
-        post_admin_events[3].actor_id.as_deref(),
-        Some(admin.id.as_str())
-    );
-    let signed_meta: serde_json::Value =
-        serde_json::from_str(&post_admin_events[3].sanitized_meta_json).unwrap();
+    assert_eq!(post_admin_events.len(), 2);
+    let second = post_admin_events[1].clone();
+    assert_eq!(second.seq, first.seq + 1);
+    assert_eq!(second.event_type, "audit.checkpoint_signed");
+    assert_eq!(second.actor_kind, ActorKind::User);
+    assert_eq!(second.actor_id.as_deref(), Some(admin.id.as_str()));
+    let signed_meta: serde_json::Value = serde_json::from_str(&second.sanitized_meta_json).unwrap();
     assert_eq!(signed_meta["seq"], first.seq);
     assert_eq!(signed_meta["key_id"], sig.key_id);
 
-    // Re-submitting an admin checkpoint at the same seq or overwriting with a conflicting key/signature MUST fail with Conflict and append no second event.
+    // Re-submitting an Admin checkpoint at `first.seq` or overwriting offline with a conflicting key MUST fail with Conflict.
     assert!(matches!(
         s.record_live_audit_checkpoint(Some(&admin.id), &live_first)
             .await,
@@ -355,17 +357,31 @@ async fn signed_live_and_archive_checkpoints_enforce_admin_rbac_and_prevent_unsi
         s.record_live_audit_checkpoint(None, &conflicting_sig).await,
         Err(MastError::Conflict(_))
     ));
-    assert_eq!(s.list_all_audit_events_ordered().await.unwrap().len(), 4);
 
+    // Append `third` (seq 3) and `fourth` (seq 4); a stale-head Admin checkpoint targeting `third.seq`
+    // (after `fourth` has already committed) MUST return Conflict and record neither checkpoint nor Audit Event!
+    let third = s.append_audit_event(audit_event("third")).await.unwrap();
+    let fourth = s.append_audit_event(audit_event("fourth")).await.unwrap();
     let live_third = LiveAuditCheckpoint {
         seq: third.seq,
         event_hash: third.event_hash.clone(),
         signature: sig.clone(),
     };
+    assert!(matches!(
+        s.record_live_audit_checkpoint(Some(&admin.id), &live_third)
+            .await,
+        Err(MastError::Conflict(_))
+    ));
+    assert_eq!(
+        s.latest_live_audit_checkpoint().await.unwrap().unwrap().seq,
+        first.seq
+    );
+    assert_eq!(s.list_all_audit_events_ordered().await.unwrap().len(), 4);
+
+    // Offline (`actor = None`) checkpointing on an existing live event appends no trailing event and is idempotent on identical data.
     s.record_live_audit_checkpoint(None, &live_third)
         .await
         .unwrap();
-    // Offline (`actor = None`) checkpointing appends no trailing event and is idempotent on identical data.
     s.record_live_audit_checkpoint(None, &live_third)
         .await
         .unwrap();
@@ -414,7 +430,6 @@ async fn signed_live_and_archive_checkpoints_enforce_admin_rbac_and_prevent_unsi
             .unwrap(),
         2
     );
-    let fourth = post_admin_events[3].clone();
     let second_archive = AuditCheckpoint {
         seq: fourth.seq,
         event_hash: fourth.event_hash,

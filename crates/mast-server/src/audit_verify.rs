@@ -49,6 +49,8 @@ pub struct StoreAuditVerification {
     pub checkpoint_signed: Option<bool>,
     pub signature_valid: Option<bool>,
     pub signed_checkpoint: Option<SignedCheckpointSummary>,
+    #[serde(skip)]
+    pub verified_head: Option<(i64, Vec<u8>)>,
 }
 
 pub async fn verify_store_audit_chain(store: &dyn AuditRepo) -> MastResult<StoreAuditVerification> {
@@ -94,6 +96,7 @@ pub async fn verify_store_audit_chain_with_options(
     let mut mismatched_live_seq: Option<i64> = None;
     let mut seen_expected_live = false;
     let mut mismatched_expected = false;
+    let mut verified_head: Option<(i64, Vec<u8>)> = None;
 
     // Start at the first stored row so a reinserted archived row also fails verification.
     'pages: loop {
@@ -105,6 +108,7 @@ pub async fn verify_store_audit_chain_with_options(
             if !verifier.push(&event) {
                 break 'pages;
             }
+            verified_head = Some((event.seq, event.event_hash.clone()));
             if needs_archive_event
                 && archive_cp
                     .as_ref()
@@ -226,10 +230,10 @@ pub async fn verify_store_audit_chain_with_options(
         if expected.seq <= 0 || expected.event_hash.len() != mast_core::AUDIT_HASH_LEN {
             record_invalid(&mut report, expected.seq.max(1));
         } else {
-            let matched_archive = archive_cps
-                .iter()
-                .any(|cp| cp.seq == expected.seq && cp.event_hash == expected.event_hash);
-            if mismatched_expected || (!seen_expected_live && !matched_archive) {
+            let matched_latest_archive = archive_cp
+                .as_ref()
+                .is_some_and(|cp| cp.seq == expected.seq && cp.event_hash == expected.event_hash);
+            if mismatched_expected || (!seen_expected_live && !matched_latest_archive) {
                 record_invalid(&mut report, expected.seq);
             }
         }
@@ -260,6 +264,7 @@ pub async fn verify_store_audit_chain_with_options(
         checkpoint_signed,
         signature_valid,
         signed_checkpoint: latest_signed,
+        verified_head,
     })
 }
 

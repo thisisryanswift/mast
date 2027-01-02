@@ -277,18 +277,16 @@ pub async fn audit_checkpoint(
                 preflight.report.first_invalid_seq.unwrap_or_default()
             ));
         }
-        let head = store
-            .latest_audit_event()
-            .await
-            .map_err(|e| e.to_string())?
+        let (head_seq, head_hash) = preflight
+            .verified_head
             .ok_or_else(|| "cannot create a checkpoint: Audit Log has no events".to_owned())?;
         let live = match store
             .latest_live_audit_checkpoint()
             .await
             .map_err(|e| e.to_string())?
         {
-            Some(existing) if existing.seq == head.seq => {
-                if existing.event_hash != head.event_hash
+            Some(existing) if existing.seq == head_seq => {
+                if existing.event_hash != head_hash
                     || existing.signature.suite_id != signer.suite_id()
                     || existing.signature.key_id != signer.key_id()
                     || existing.signature.public_key != signer.verifying_key().public_key()
@@ -302,11 +300,11 @@ pub async fn audit_checkpoint(
             _ => {
                 let signed_at = now_ms();
                 let signature = signer
-                    .sign_live_checkpoint(head.seq, &head.event_hash, signed_at)
+                    .sign_live_checkpoint(head_seq, &head_hash, signed_at)
                     .map_err(|e| e.to_string())?;
                 let live = LiveAuditCheckpoint {
-                    seq: head.seq,
-                    event_hash: head.event_hash,
+                    seq: head_seq,
+                    event_hash: head_hash,
                     signature,
                 };
                 store
@@ -793,6 +791,14 @@ pub async fn audit_verify(
     let report = result.report;
     if report.valid {
         eprintln!("audit chain OK: {} event(s) verified", report.checked_count);
+    } else if let (Some(expected), Some(latest_archive_seq)) =
+        (expected_cp.as_ref(), result.checkpoint_seq)
+        && expected.seq < latest_archive_seq
+    {
+        eprintln!(
+            "AUDIT CHAIN TAMPERED: expected checkpoint seq {} precedes latest archive boundary seq {} (a fresh post-archive checkpoint receipt is required once archiving passes an older receipt)",
+            expected.seq, latest_archive_seq
+        );
     } else {
         eprintln!(
             "AUDIT CHAIN TAMPERED: first invalid seq {}",

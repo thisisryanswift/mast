@@ -829,8 +829,10 @@ async fn expect_checkpoint_pins_off_host_receipt_and_catches_rollback_and_wipe_a
     }
 
     // Also test on a separate database that archiving `1..=3` (`--before-seq 4`) still satisfies
-    // `--expect-checkpoint cp3.json` via verified `audit_checkpoints` boundary matching, while
-    // `--expect-checkpoint cp6.json` still matches the remaining live chain!
+    // `--expect-checkpoint cp3.json` when `seq = 3` is the LATEST archive replay boundary, while
+    // `--expect-checkpoint cp6.json` matches the replayed live chain; once a SECOND archive
+    // (`--before-seq 6`) advances the latest archive boundary to `seq = 5`, the historical receipt
+    // `cp3.json` (`seq = 3 < 5`) MUST fail closed while `cp6.json` (`seq = 6`, live) still verifies!
     {
         let fa = Fixture::new(3, None).await;
         fa.success(&["export-key", "--out", "vk.json"]);
@@ -856,6 +858,34 @@ async fn expect_checkpoint_pins_off_host_receipt_and_catches_rollback_and_wipe_a
             ]);
             assert_eq!(ok["valid"], true);
         }
+
+        // Second archive advances the latest replay boundary to `seq = 5`.
+        fa.success(&["archive", "--out", "seg5.jsonl", "--before-seq", "6"]);
+        assert_eq!(
+            fa.success(&[
+                "verify",
+                "--verifying-key",
+                "vk.json",
+                "--expect-checkpoint",
+                "cp6.json",
+            ])["valid"],
+            true
+        );
+        let stale_boundary = fa.run(&[
+            "verify",
+            "--verifying-key",
+            "vk.json",
+            "--expect-checkpoint",
+            "cp3.json",
+        ]);
+        assert_eq!(stale_boundary.status.code(), Some(2));
+        let stale_report: Value = serde_json::from_slice(&stale_boundary.stdout).unwrap();
+        assert_eq!(stale_report["valid"], false);
+        assert_eq!(stale_report["first_invalid_seq"], 3);
+        assert!(
+            String::from_utf8_lossy(&stale_boundary.stderr)
+                .contains("precedes latest archive boundary")
+        );
     }
 
     // Attack 1 (Rollback): Attacker deletes events 4..=6 AND deletes live checkpoint 6, rolling back to

@@ -120,17 +120,16 @@ pub async fn checkpoint(State(state): State<AppState>, auth: AuthUser) -> ApiRes
             "Cannot sign an audit checkpoint while the Audit Log fails verification",
         ));
     }
-    let head = state.store.latest_audit_event().await?.ok_or_else(|| {
+    let (head_seq, head_hash) = preflight.verified_head.ok_or_else(|| {
         ApiError::conflict("Cannot sign an audit checkpoint on an empty Audit Log")
     })?;
     let signed_at = now_ms();
-    let signature =
-        state
-            .audit_signing_key
-            .sign_live_checkpoint(head.seq, &head.event_hash, signed_at)?;
+    let signature = state
+        .audit_signing_key
+        .sign_live_checkpoint(head_seq, &head_hash, signed_at)?;
     let live = LiveAuditCheckpoint {
-        seq: head.seq,
-        event_hash: head.event_hash,
+        seq: head_seq,
+        event_hash: head_hash,
         signature,
     };
     state

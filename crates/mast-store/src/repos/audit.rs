@@ -382,18 +382,34 @@ impl AuditRepo for SqliteStore {
                 "live audit checkpoint overlaps an archived segment".into(),
             ));
         }
-        let matching_event: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM audit_events WHERE seq = ? AND event_hash = ?)",
-        )
-        .bind(checkpoint.seq)
-        .bind(&checkpoint.event_hash)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        if !matching_event {
-            return Err(MastError::Conflict(
-                "audit checkpoint target event is missing or changed".into(),
-            ));
+        if actor.is_some() {
+            let latest: Option<(i64, Vec<u8>)> = sqlx::query_as(
+                "SELECT seq, event_hash FROM audit_events ORDER BY seq DESC LIMIT 1",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            if !latest
+                .is_some_and(|(seq, hash)| seq == checkpoint.seq && hash == checkpoint.event_hash)
+            {
+                return Err(MastError::Conflict(
+                    "live audit head advanced or changed before checkpoint commit".into(),
+                ));
+            }
+        } else {
+            let matching_event: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM audit_events WHERE seq = ? AND event_hash = ?)",
+            )
+            .bind(checkpoint.seq)
+            .bind(&checkpoint.event_hash)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            if !matching_event {
+                return Err(MastError::Conflict(
+                    "audit checkpoint target event is missing or changed".into(),
+                ));
+            }
         }
 
         let existing = map_opt(

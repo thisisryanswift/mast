@@ -368,7 +368,7 @@ Verify the archived segment and its detached hybrid signature offline against yo
 mast audit verify-archive audit.jsonl --verifying-key audit-verifying-key.json
 ```
 
-Unpinned `mast audit verify` (without `--verifying-key`) only checks self-consistency against public keys stored in SQLite; `--verifying-key` authenticates the signer, and `--expect-checkpoint` pins `(seq, event_hash_hex)` to detect rollback to an older checkpoint. Events appended after the latest signed checkpoint are covered only by the unkeyed `SHA-512` chain until the next checkpoint is signed. To cut by position instead of age, use `--before-seq N`, which archives events below `N`.
+Unpinned `mast audit verify` (without `--verifying-key`) only checks self-consistency against public keys stored in SQLite; `--verifying-key` authenticates the signer through the retained signed checkpoint's `seq`, and `--expect-checkpoint` pins `(seq, event_hash_hex)` against a replayed live event or the latest archive boundary to detect rollback or wipe-and-resign (record a fresh checkpoint receipt after archiving, as receipts older than the latest archive boundary fail closed). Events appended after the latest signed checkpoint are covered only by the unkeyed `SHA-512` chain until the next checkpoint is signed. To cut by position instead of age, use `--before-seq N`, which archives events below `N`.
 
 ## Threat model & security boundaries
 
