@@ -156,9 +156,10 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         }
         let access = self.authorize(&req).await?;
         let endpoint = service_endpoint(&access.service)?;
-        // Downstream session, protocol and routing headers describe the Bundle call, not this upstream.
+        // Downstream session, protocol, routing, and spoofed approval-proof headers stay local.
         req.headers.remove(SESSION_HEADER);
         req.headers.remove(PROTOCOL_HEADER);
+        req.headers.remove(mast_jit::APPROVAL_PROOF_HEADER);
         strip_routing_and_param_headers(&mut req.headers);
         let mut value = parse_request(&req.body)?;
         sanitize_downstream_request(&mut value)?;
@@ -209,6 +210,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         &self,
         mut req: McpHttpRequest,
     ) -> MastResult<McpHttpResponse> {
+        req.headers.remove(mast_jit::APPROVAL_PROOF_HEADER);
         let access = self.authorize(&req).await?;
         let endpoint = service_endpoint(&access.service)?;
         let downstream = session_header(&req.headers)?.map(str::to_owned);

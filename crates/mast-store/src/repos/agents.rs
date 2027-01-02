@@ -28,6 +28,15 @@ pub(super) async fn end_pending_access(
     )?;
     exec_done(
         sqlx::query(
+            "UPDATE approval_requests SET approval_proof_enc = NULL \
+             WHERE agent_id = ? AND approval_proof_enc IS NOT NULL",
+        )
+        .bind(id.as_str())
+        .execute(&mut *conn)
+        .await,
+    )?;
+    exec_done(
+        sqlx::query(
             "UPDATE ephemeral_leases SET revoked_at = ? WHERE revoked_at IS NULL \
              AND grant_id IN (SELECT id FROM grants WHERE agent_id = ?)",
         )

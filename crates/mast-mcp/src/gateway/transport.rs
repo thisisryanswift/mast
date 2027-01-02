@@ -165,13 +165,14 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         auth: &UpstreamAuthHeader,
         now: i64,
     ) -> MastResult<Handshake> {
+        let auth = auth.without_approval_proof();
         let mut req = internal_request(caller.service(), Method::POST, now);
         req.body = initialize_request().to_string().into();
-        let response = self.send(&req, caller, transport, auth).await?;
+        let response = self.send(&req, caller, transport, &auth).await?;
         let status = response.status();
         if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
             if is_stateless_rejection(response).await {
-                return self.discover_handshake(caller, transport, auth, now).await;
+                return self.discover_handshake(caller, transport, &auth, now).await;
             }
             return Ok(Handshake::Refused(status));
         }
@@ -187,7 +188,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .as_i64()
             .is_some_and(is_stateless_rejection_code)
         {
-            return self.discover_handshake(caller, transport, auth, now).await;
+            return self.discover_handshake(caller, transport, &auth, now).await;
         }
         let raw_protocol = initialized["result"]["protocolVersion"]
             .as_str()
@@ -202,7 +203,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             upstream_id: upstream_id.clone(),
             pooled: false,
         };
-        let response = self.send(&req, caller, &session_transport, auth).await?;
+        let response = self.send(&req, caller, &session_transport, &auth).await?;
         if !response.status().is_success() {
             return Err(upstream("Upstream MCP initialized notification failed"));
         }
@@ -220,6 +221,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         auth: &UpstreamAuthHeader,
         now: i64,
     ) -> MastResult<Handshake> {
+        let auth = auth.without_approval_proof();
         let mut req = internal_request(caller.service(), Method::POST, now);
         req.headers.insert(
             PROTOCOL_HEADER,
@@ -231,7 +233,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             upstream_id: None,
             pooled: false,
         };
-        let response = self.send(&req, caller, &direct, auth).await?;
+        let response = self.send(&req, caller, &direct, &auth).await?;
         if !response.status().is_success() {
             return Ok(Handshake::Refused(response.status()));
         }
@@ -274,7 +276,8 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             let refreshed = self
                 .oauth
                 .refresh_after_unauthorized(service, auth, req.now_ms)
-                .await?;
+                .await?
+                .with_approval_proof(auth.approval_proof.clone());
             let current = self
                 .recheck_for_retry(caller, &refreshed, req.now_ms)
                 .await?;
@@ -359,6 +362,21 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         }
         if let Some((name, value)) = &auth.header {
             request = request.header(name.clone(), value.clone());
+        }
+        if let Some(proof) = &auth.approval_proof {
+            let endpoint_origin = transport.endpoint.origin().ascii_serialization();
+            if proof.aud != endpoint_origin {
+                return Err(upstream_auth(
+                    "Passkey approval proof audience does not match upstream origin",
+                ));
+            }
+            if proof.expires_at <= now_ms().max(req.now_ms) {
+                return Err(upstream_auth("Passkey approval proof has expired"));
+            }
+            let mut value = HeaderValue::from_str(proof.header_value.expose_secret())
+                .map_err(|_| upstream_auth("Invalid Passkey approval proof header"))?;
+            value.set_sensitive(true);
+            request = request.header("X-MAST-Approval-Proof", value);
         }
         if req.method == Method::POST {
             let body = adapt_body_for_upstream_version(&req.body, out_version)

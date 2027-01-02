@@ -120,6 +120,7 @@ pub fn grant_revision(grant: &Grant, rules: &[PolicyRule]) -> String {
                 r.id.as_str(),
                 r.capability,
                 r.effect.as_str(),
+                r.approval_mode.as_str(),
                 r.constraints_json,
                 r.priority
             ])

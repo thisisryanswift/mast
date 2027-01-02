@@ -1,9 +1,10 @@
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use mast_core::capability_pattern::{GLOB_METACHARACTERS, escaped_literal};
 use mast_core::{
-    EphemeralLease, Grant, LeaseId, PolicyEffect, PolicyRule, PolicyRuleId, UnknownToolAction,
-    compute_call_hash,
+    ApprovalMode, EphemeralLease, Grant, LeaseId, PolicyEffect, PolicyRule, PolicyRuleId,
+    UnknownToolAction, compute_call_hash,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,6 +20,7 @@ pub enum PolicyDecision {
     Ask {
         reason: String,
         matched_rule_id: Option<PolicyRuleId>,
+        approval_mode: ApprovalMode,
     },
     Deny {
         reason: String,
@@ -72,12 +74,17 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
         };
     }
 
+    let matched_requires_exact_lease = matched.is_some_and(|rule| {
+        rule.effect == PolicyEffect::Ask && !rule.approval_mode.allows_broader_scope()
+    });
+
     if let Some(lease) = input.active_lease.filter(|lease| {
         lease.grant_id == grant.id
             && lease.capability == input.capability
             && lease.revoked_at.is_none()
             && lease.expires_at > input.now_ms
             && lease.remaining_uses.is_none_or(|uses| uses > 0)
+            && (!matched_requires_exact_lease || lease.call_hash.is_some())
             && lease.call_hash.as_ref().is_none_or(|hash| {
                 *hash
                     == compute_call_hash(
@@ -111,6 +118,7 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
                 PolicyEffect::Ask => PolicyDecision::Ask {
                     reason: "Matched Ask Policy Rule".into(),
                     matched_rule_id,
+                    approval_mode: rule.approval_mode,
                 },
             }
         }
@@ -122,20 +130,44 @@ pub(crate) fn evaluate(input: PolicyInput<'_>, for_listing: bool) -> PolicyDecis
             UnknownToolAction::Ask => PolicyDecision::Ask {
                 reason: "Unknown capability requires approval".into(),
                 matched_rule_id: None,
+                approval_mode: ApprovalMode::Any,
             },
         },
     }
 }
 
+/// Evaluates the effective [`ApprovalMode`] of `rules` for `(capability, args)` when the policy
+/// currently resolves to `ask` (`ApprovalMode::Any` otherwise).
+pub fn effective_ask_mode(
+    grant: &Grant,
+    rules: &[PolicyRule],
+    capability: &str,
+    args: &Value,
+    now_ms: i64,
+) -> ApprovalMode {
+    match evaluate_policy(PolicyInput {
+        grant: Some(grant),
+        rules,
+        active_lease: None,
+        capability,
+        args,
+        now_ms,
+    }) {
+        PolicyDecision::Ask { approval_mode, .. } => approval_mode,
+        _ => ApprovalMode::Any,
+    }
+}
+
 /// Orders matching rules, winner first: Deny, then Allow, then Ask, whatever their priority or
-/// how specific their pattern is. Priority only breaks ties within one effect.
-pub(crate) fn precedence(rule: &PolicyRule) -> (u8, i64, &PolicyRuleId) {
+/// how specific their pattern is. Priority breaks ties within one effect, and among equal-priority
+/// Ask rules a stricter [`ApprovalMode`] wins (`once_passkey > once > any`).
+pub(crate) fn precedence(rule: &PolicyRule) -> (u8, i64, Reverse<ApprovalMode>, &PolicyRuleId) {
     let effect = match rule.effect {
         PolicyEffect::Deny => 0,
         PolicyEffect::Allow => 1,
         PolicyEffect::Ask => 2,
     };
-    (effect, rule.priority, &rule.id)
+    (effect, rule.priority, Reverse(rule.approval_mode), &rule.id)
 }
 
 /// Whether `rule` addresses `capability`, before its constraints are considered.

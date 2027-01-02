@@ -22,6 +22,7 @@ pub struct PasswordChange {
 }
 
 /// A verified Passkey assertion, and what it changes on the stored Passkey.
+#[derive(Clone)]
 pub struct PasskeyUse {
     pub id: PasskeyId,
     /// The serialized Passkey the assertion was verified against. Never a later read: that
@@ -29,6 +30,14 @@ pub struct PasskeyUse {
     pub previous_json: String,
     /// The same with the sign counter and backup state of the assertion, if they differ.
     pub next_json: String,
+}
+
+impl std::fmt::Debug for PasskeyUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyUse")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a User proved to log in, as it was when verified. Input for

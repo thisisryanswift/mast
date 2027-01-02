@@ -197,6 +197,7 @@ impl ProtocolFixture {
                 grant_id: grant.id.clone(),
                 capability: cap.into(),
                 effect,
+                approval_mode: mast_core::ApprovalMode::Any,
                 constraints_json: "{}".into(),
                 priority: 100,
                 created_at: now,

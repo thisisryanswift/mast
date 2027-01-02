@@ -108,6 +108,8 @@ pub struct ServerConfig {
     pub public_base_url: String,
     /// Inline JIT hold window before returning a `pending_approval` ticket.
     pub jit_hold: Duration,
+    /// Pending `ApprovalRequest` lifetime before expiring (`DEFAULT_REQUEST_TTL`).
+    pub jit_request_ttl: Duration,
     pub step_up_window_ms: i64,
     pub jit_step_up_window_ms: i64,
     pub session_ttl_ms: i64,
@@ -132,6 +134,7 @@ impl std::fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("public_base_url", &self.public_base_url)
             .field("jit_hold", &self.jit_hold)
+            .field("jit_request_ttl", &self.jit_request_ttl)
             .field("step_up_window_ms", &self.step_up_window_ms)
             .field("jit_step_up_window_ms", &self.jit_step_up_window_ms)
             .field("session_ttl_ms", &self.session_ttl_ms)
@@ -149,6 +152,7 @@ impl ServerConfig {
         Self {
             public_base_url: public_base_url.into().trim_end_matches('/').to_owned(),
             jit_hold: mast_jit::DEFAULT_HOLD_WINDOW,
+            jit_request_ttl: mast_jit::DEFAULT_REQUEST_TTL,
             step_up_window_ms: DEFAULT_STEP_UP_WINDOW_MS,
             jit_step_up_window_ms: DEFAULT_JIT_STEP_UP_WINDOW_MS,
             session_ttl_ms: DEFAULT_SESSION_TTL_HOURS * 3_600_000,
@@ -186,6 +190,14 @@ pub enum ChallengeKind {
         /// As for `Login`.
         passkeys: Vec<UserPasskey>,
     },
+    ApprovalProof {
+        user_id: UserId,
+        session_id: SessionId,
+        approval_id: ApprovalRequestId,
+        challenge: mast_jit::ApprovalProofChallenge,
+        expected_challenge: [u8; 32],
+        passkeys: Vec<UserPasskey>,
+    },
 }
 
 impl ChallengeKind {
@@ -194,7 +206,8 @@ impl ChallengeKind {
             Self::Registration { user_id, .. }
             | Self::Login { user_id, .. }
             | Self::StepUp { user_id, .. }
-            | Self::MfaPasskey { user_id, .. } => user_id,
+            | Self::MfaPasskey { user_id, .. }
+            | Self::ApprovalProof { user_id, .. } => user_id,
         }
     }
 }
@@ -203,7 +216,7 @@ impl ChallengeKind {
 /// literals, so loopback-IP deployments use RP ID `localhost` on the same port/scheme.
 ///
 /// Also returns `public` as a browser must open it for Passkeys to work.
-fn build_webauthn(public: &Url) -> MastResult<(Webauthn, Vec<String>, Url)> {
+fn build_webauthn(public: &Url) -> MastResult<(Webauthn, String, Vec<String>, Url)> {
     let mut allowed = vec![public.origin().ascii_serialization()];
     let loopback = match public.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -226,7 +239,7 @@ fn build_webauthn(public: &Url) -> MastResult<(Webauthn, Vec<String>, Url)> {
     let webauthn = WebauthnBuilder::new(&rp_id, &rp_origin)
         .and_then(|b| b.rp_name("MAST").build())
         .map_err(|e| MastError::Validation(format!("WebAuthn configuration failed: {e}")))?;
-    Ok((webauthn, allowed, browser_url))
+    Ok((webauthn, rp_id, allowed, browser_url))
 }
 
 fn localhost_alias(public: &Url, allowed: &mut Vec<String>) -> MastResult<Url> {
@@ -427,6 +440,7 @@ pub struct AppInner {
     pub oidc_states: RwLock<HashMap<String, PendingOidcState>>,
     pub dispatcher: Arc<dyn NotificationDispatcher>,
     pub webauthn: Arc<Webauthn>,
+    pub rp_id: String,
     pub challenges: RwLock<HashMap<String, PendingWebAuthnChallenge>>,
     pub mfa_challenges: RwLock<HashMap<String, PendingMfaChallenge>>,
     /// Pending `mast login --browser` handoffs.
@@ -501,7 +515,7 @@ impl AppState {
                 ));
             }
         }
-        let (webauthn, allowed_origins, browser_url) = build_webauthn(&public)?;
+        let (webauthn, rp_id, allowed_origins, browser_url) = build_webauthn(&public)?;
 
         let keyring = Arc::new(VaultKeyRing::new());
         let credentials = Arc::new(CredentialSlots::new(store.clone(), keyring.clone()));
@@ -517,6 +531,7 @@ impl AppState {
             Arc::new(HttpNotificationDispatcher::new()?);
         let mut jit_config = JitConfig::new(config.public_base_url.clone(), host_key.clone());
         jit_config.hold_window = config.jit_hold;
+        jit_config.default_request_ttl = config.jit_request_ttl;
         let kdf_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_KDFS));
         let vault_key_lock = Arc::new(tokio::sync::Mutex::new(()));
         let vault_unlocker = Arc::new(VaultUnlocker::new(
@@ -571,6 +586,7 @@ impl AppState {
             oidc_states: RwLock::default(),
             dispatcher,
             webauthn: Arc::new(webauthn),
+            rp_id,
             challenges: RwLock::default(),
             mfa_challenges: RwLock::default(),
             cli_logins: CliLogins::new(config.cli_login_ttl),
@@ -901,7 +917,7 @@ mod tests {
 
     #[test]
     fn browser_links_use_the_origin_passkeys_belong_to() {
-        let browser = |raw: &str| build_webauthn(&Url::parse(raw).unwrap()).unwrap().2;
+        let browser = |raw: &str| build_webauthn(&Url::parse(raw).unwrap()).unwrap().3;
         assert_eq!(
             browser("http://127.0.0.1:8443").as_str(),
             "http://localhost:8443/"

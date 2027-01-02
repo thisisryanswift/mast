@@ -65,6 +65,8 @@ pub async fn list(
 pub struct RuleInput {
     capability: String,
     effect: String,
+    #[serde(default, deserialize_with = "non_null")]
+    approval_mode: Option<String>,
     /// Kept as text: parsing it here would round integers beyond 64 bits unnoticed.
     #[serde(default)]
     constraints: Option<Box<RawValue>>,
@@ -117,6 +119,17 @@ pub fn draft_rules(inputs: Vec<RuleInput>, existing: &[PolicyRule]) -> ApiResult
             }
             let effect = PolicyEffect::parse(&input.effect)
                 .ok_or_else(|| invalid("effect must be allow, ask, or deny".into()))?;
+            let approval_mode = match input.approval_mode.as_deref() {
+                None => ApprovalMode::Any,
+                Some(raw) => ApprovalMode::parse(raw).ok_or_else(|| {
+                    invalid("approval_mode must be any, once, or once_passkey".into())
+                })?,
+            };
+            if effect != PolicyEffect::Ask && approval_mode != ApprovalMode::Any {
+                return Err(invalid(
+                    "approval_mode other than any is only valid when effect is ask".into(),
+                ));
+            }
             let priority = input.priority.unwrap_or(100);
             if !(-MAX_PRIORITY..=MAX_PRIORITY).contains(&priority) {
                 return Err(invalid("priority must be within ±(2^53 - 1)".into()));
@@ -141,6 +154,7 @@ pub fn draft_rules(inputs: Vec<RuleInput>, existing: &[PolicyRule]) -> ApiResult
                     return Ok(RuleDraft {
                         capability,
                         effect,
+                        approval_mode,
                         constraints: RuleConstraints::CopyOf(id.into()),
                         priority,
                     });
@@ -160,6 +174,7 @@ pub fn draft_rules(inputs: Vec<RuleInput>, existing: &[PolicyRule]) -> ApiResult
             Ok(RuleDraft {
                 capability,
                 effect,
+                approval_mode,
                 constraints: RuleConstraints::Json(constraints),
                 priority,
             })

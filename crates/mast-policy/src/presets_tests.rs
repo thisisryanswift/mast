@@ -53,6 +53,7 @@ fn rule(capability: &str, effect: PolicyEffect) -> PolicyRule {
         grant_id: "grant".into(),
         capability: capability.into(),
         effect,
+        approval_mode: mast_core::ApprovalMode::Any,
         constraints_json: "{}".into(),
         priority: 100,
         created_at: 0,

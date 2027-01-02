@@ -483,12 +483,13 @@ impl PolicyRule {
     /// Everything that is saved about the rule except its identity and timestamps. Two rule
     /// sets with the same contents are the same policy, so replacing one with the other writes
     /// nothing. Formatting of the constraints does not matter.
-    pub fn content(&self) -> (&str, &'static str, i64, String) {
+    pub fn content(&self) -> (&str, &'static str, &'static str, i64, String) {
         let constraints = serde_json::from_str::<Value>(&self.constraints_json)
             .map_or_else(|_| self.constraints_json.clone(), |value| value.to_string());
         (
             &self.capability,
             self.effect.as_str(),
+            self.approval_mode.as_str(),
             self.priority,
             constraints,
         )
@@ -562,12 +563,61 @@ impl PolicyEffect {
     }
 }
 
+/// Per-rule approval restriction on an `ask` Policy Rule.
+///
+/// Ordered from least restrictive to strictest (`Any < Once < OncePasskey`) so the effective mode
+/// is always `.max(...)` (fail-closed).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Standard `ask`: permits `approve_once`, `approve_lease`, and `promote_allow`.
+    #[default]
+    Any,
+    /// Single-call only: refuses `approve_lease` and `promote_allow`.
+    Once,
+    /// Single-call with a fresh per-request WebAuthn Passkey assertion (`UV=1`) signing the
+    /// exact call (`X-MAST-Approval-Proof`); refuses leases, promotion, quick-action approve
+    /// tokens, and 60-second step-up reuse.
+    OncePasskey,
+}
+
+impl ApprovalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Once => "once",
+            Self::OncePasskey => "once_passkey",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "any" => Some(Self::Any),
+            "once" => Some(Self::Once),
+            "once_passkey" => Some(Self::OncePasskey),
+            _ => None,
+        }
+    }
+
+    pub fn allows_broader_scope(self) -> bool {
+        matches!(self, Self::Any)
+    }
+
+    pub fn requires_passkey_proof(self) -> bool {
+        matches!(self, Self::OncePasskey)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PolicyRule {
     pub id: PolicyRuleId,
     pub grant_id: GrantId,
     pub capability: String,
     pub effect: PolicyEffect,
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
     pub constraints_json: String,
     pub priority: i64,
     pub created_at: i64,
@@ -656,6 +706,12 @@ pub struct ApprovalRequest {
     /// key. `None` for rows older than migration 0007 and once purged after `expires_at`.
     #[serde(skip)]
     pub full_args_enc: Option<SecretBytes>,
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
+    /// Ephemeral WebAuthn Passkey approval proof sealed with the host key; cleared to `None`
+    /// immediately upon single-use consumption or expiry.
+    #[serde(skip)]
+    pub approval_proof_enc: Option<SecretBytes>,
     pub status: ApprovalStatus,
     pub decision_scope: Option<DecisionScope>,
     pub decided_by_user_id: Option<UserId>,
@@ -740,6 +796,8 @@ pub enum DecisionVia {
     Session,
     /// A single-use notification button token.
     QuickAction,
+    /// A browser session with a fresh per-request WebAuthn Passkey assertion (`once_passkey`).
+    PasskeyProof,
 }
 
 impl DecisionVia {
@@ -747,6 +805,7 @@ impl DecisionVia {
         match self {
             Self::Session => "session",
             Self::QuickAction => "quick_action",
+            Self::PasskeyProof => "passkey_proof",
         }
     }
 }

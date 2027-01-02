@@ -702,4 +702,70 @@ describe("PolicyEditor — Grant Presets and review", () => {
       ],
     });
   });
+
+  describe("per-rule approval_mode", () => {
+    it("renders approval_mode selector for ask rules on MCP Services, saves once and once_passkey, and resets when switched away from ask", async () => {
+      const { onSave } = setup({
+        grant: grant({
+          rules: [
+            ruleDto("r1", "create_issue", "ask", { approval_mode: "once" }),
+            ruleDto("r2", "delete_repo", "ask", { approval_mode: "once_passkey" }),
+          ],
+        }),
+      });
+      await settled();
+
+      const createMode = screen.getByLabelText("Approval mode for create_issue") as HTMLSelectElement;
+      const deleteMode = screen.getByLabelText("Approval mode for delete_repo") as HTMLSelectElement;
+      expect(createMode.value).toBe("once");
+      expect(deleteMode.value).toBe("once_passkey");
+      expect(screen.queryByLabelText("Approval mode for list_repos")).not.toBeInTheDocument();
+
+      // Switch list_repos to ask and choose Once + Passkey
+      await userEvent.click(await editable("list_repos", "ask"));
+      await userEvent.selectOptions(screen.getByLabelText("Approval mode for list_repos"), "once_passkey");
+
+      // Switch create_issue to deny -> selector disappears and approval_mode is omitted on save
+      await userEvent.click(await editable("create_issue", "deny"));
+      expect(screen.queryByLabelText("Approval mode for create_issue")).not.toBeInTheDocument();
+
+      const saved = await save(onSave);
+      expect(saved.rules).toEqual([
+        { capability: "list_repos", effect: "ask", approval_mode: "once_passkey" },
+        { capability: "create_issue", effect: "deny", priority: 100 },
+        { capability: "delete_repo", effect: "ask", approval_mode: "once_passkey", priority: 100 },
+      ]);
+    });
+
+    it("omits approval_mode selector on http_upstream Services and confirms loosening when relaxing once_passkey to any", async () => {
+      const { unmount } = setup({
+        service: service({ service_kind: "http_upstream", discovered_tools: [] }),
+        grant: null,
+        presets: undefined,
+      });
+      await userEvent.type(screen.getByLabelText("Custom capability glob"), "POST /**");
+      await click(/add rule/i);
+      expect(screen.queryByLabelText(/approval mode for/i)).not.toBeInTheDocument();
+      unmount();
+
+      const { onSave } = setup({
+        grant: grant({
+          rules: [ruleDto("r1", "delete_repo", "ask", { approval_mode: "once_passkey" })],
+        }),
+      });
+      await settled();
+      await userEvent.selectOptions(screen.getByLabelText("Approval mode for delete_repo"), "any");
+      await click(/save grant/i);
+      const confirm = await dialog();
+      expect(within(confirm).getByRole("list", { name: "Removed protections" })).toHaveTextContent(
+        "delete_repo = ask (once_passkey)",
+      );
+      expect(onSave).not.toHaveBeenCalled();
+      await userEvent.click(within(confirm).getByRole("button", { name: /save grant/i }));
+      await waitFor(() => expect(onSave).toHaveBeenCalled());
+      expect(onSave.mock.lastCall![0].rules).toEqual([
+        { capability: "delete_repo", effect: "ask", priority: 100 },
+      ]);
+    });
+  });
 });

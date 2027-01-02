@@ -17,15 +17,22 @@ pub(super) async fn insert_policy_rule(
     conn: &mut SqliteConnection,
     r: &PolicyRule,
 ) -> MastResult<()> {
+    if r.effect != PolicyEffect::Ask && r.approval_mode != ApprovalMode::Any {
+        return Err(MastError::Validation(
+            "approval_mode other than any is only valid on ask Policy Rules".to_string(),
+        ));
+    }
     exec_done(
         sqlx::query(
-            "INSERT INTO policy_rules (id, grant_id, capability, effect, constraints_json, \
-             priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO policy_rules (id, grant_id, capability, effect, approval_mode, \
+             constraints_json, priority, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(r.id.as_str())
         .bind(r.grant_id.as_str())
         .bind(&r.capability)
         .bind(r.effect.as_str())
+        .bind(r.approval_mode.as_str())
         .bind(&r.constraints_json)
         .bind(r.priority)
         .bind(r.created_at)
@@ -114,7 +121,7 @@ fn require_rules_of(grant_id: &GrantId, rules: &[PolicyRule]) -> MastResult<()> 
 }
 
 /// What a rule set says, ignoring order.
-fn rule_contents(rules: &[PolicyRule]) -> Vec<(&str, &'static str, i64, String)> {
+fn rule_contents(rules: &[PolicyRule]) -> Vec<(&str, &'static str, &'static str, i64, String)> {
     let mut contents: Vec<_> = rules.iter().map(PolicyRule::content).collect();
     contents.sort_unstable();
     contents
@@ -147,6 +154,14 @@ async fn revoke_leases(
     )
     .bind(now_ms)
     .bind(grant_id.as_str())
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    sqlx::query(
+        "UPDATE approval_requests SET approval_proof_enc = NULL \
+         WHERE grant_id = ? AND approval_proof_enc IS NOT NULL",
+    )
+    .bind(grant_id.as_str())
     .execute(conn)
     .await
     .map_err(map_sqlx)?;
@@ -168,6 +183,11 @@ pub fn resolve_rules(
         .collect();
     let mut total: usize = 0;
     for draft in &drafts {
+        if draft.effect != PolicyEffect::Ask && draft.approval_mode != ApprovalMode::Any {
+            return Err(MastError::Validation(
+                "approval_mode other than any is only valid on ask Policy Rules".to_string(),
+            ));
+        }
         let constraints = match &draft.constraints {
             RuleConstraints::Json(json) => json.as_str(),
             RuleConstraints::CopyOf(id) => originals.get(id).ok_or_else(|| {
@@ -196,6 +216,7 @@ pub fn resolve_rules(
             grant_id: grant_id.clone(),
             capability: draft.capability,
             effect: draft.effect,
+            approval_mode: draft.approval_mode,
             constraints_json: match draft.constraints {
                 RuleConstraints::Json(json) => json,
                 RuleConstraints::CopyOf(id) => originals[&id].to_owned(),
@@ -583,6 +604,7 @@ mod tests {
             grant_id: grant_id.clone(),
             capability: "x".into(),
             effect: PolicyEffect::Deny,
+            approval_mode: ApprovalMode::Any,
             constraints_json: "c".repeat(30),
             priority: 0,
             created_at: 0,
@@ -591,6 +613,7 @@ mod tests {
         let copy = |id: &PolicyRuleId| RuleDraft {
             capability: "ab".into(),
             effect: PolicyEffect::Deny,
+            approval_mode: ApprovalMode::Any,
             constraints: RuleConstraints::CopyOf(id.clone()),
             priority: 0,
         };

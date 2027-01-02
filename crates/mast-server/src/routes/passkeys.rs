@@ -35,7 +35,7 @@ fn webauthn_error(error: impl std::fmt::Display) -> ApiError {
 }
 
 /// The parseable Passkeys of `user_id`, and in the same order the rows they came from.
-async fn load_passkeys(
+pub(crate) async fn load_passkeys(
     state: &AppState,
     user_id: &UserId,
 ) -> ApiResult<(Vec<UserPasskey>, Vec<Passkey>)> {
@@ -181,7 +181,7 @@ pub async fn register_finish(
     state.store.create_passkey(&row).await?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "passkey": passkey_dto(&row) })),
+        Json(json!({ "passkey": passkey_dto(&row, &state.rp_id) })),
     )
         .into_response())
 }

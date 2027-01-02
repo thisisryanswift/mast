@@ -27,6 +27,7 @@ pub enum RuleConstraints {
 pub struct RuleDraft {
     pub capability: String,
     pub effect: PolicyEffect,
+    pub approval_mode: ApprovalMode,
     pub constraints: RuleConstraints,
     pub priority: i64,
 }

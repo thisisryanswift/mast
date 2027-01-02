@@ -32,6 +32,7 @@ const ROUTING_OVERRIDE_HEADERS: &[&str] = &[
     "x-forwarded-prefix",
     "x-http-method",
     "x-http-method-override",
+    "x-mast-approval-proof",
     "x-method-override",
     "x-original-uri",
     "x-original-url",

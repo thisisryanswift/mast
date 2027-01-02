@@ -368,10 +368,15 @@ fn clean_hosts(raw: Vec<String>) -> ApiResult<Vec<String>> {
 
 fn clean_header(raw: Option<String>) -> ApiResult<Option<String>> {
     let header = clean_opt(raw).map(|h| h.to_ascii_lowercase());
-    if let Some(name) = &header
-        && http::HeaderName::from_bytes(name.as_bytes()).is_err()
-    {
-        return Err(ApiError::validation("inject header name is invalid"));
+    if let Some(name) = &header {
+        if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(ApiError::validation("inject header name is invalid"));
+        }
+        if name == "x-mast-approval-proof" {
+            return Err(ApiError::validation(
+                "X-MAST-Approval-Proof is reserved for signed Passkey approval proofs",
+            ));
+        }
     }
     Ok(header)
 }

@@ -94,7 +94,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         };
         let decision = decide_capability(&*self.store, &self.keyring, &*self.jit, &call, prepare);
         Ok(match decision.await? {
-            CapabilityDecision::Allowed(call) => Inspection::Tool(call.payload),
+            CapabilityDecision::Allowed(call) => {
+                Inspection::Tool(call.payload.with_approval_proof(call.approval_proof))
+            }
             CapabilityDecision::Denied(denial) => Inspection::Refusal(rpc.refuse(denied(denial)?)),
             CapabilityDecision::PendingApproval(approval) => {
                 Inspection::Refusal(rpc.refuse(pending(approval)))

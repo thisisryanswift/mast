@@ -262,6 +262,7 @@ pub(crate) fn policy_rule(row: &SqliteRow) -> MastResult<PolicyRule> {
         grant_id: id(row, "grant_id")?,
         capability: get(row, "capability")?,
         effect: parse_enum(row, "effect", PolicyEffect::parse)?,
+        approval_mode: parse_enum(row, "approval_mode", ApprovalMode::parse)?,
         constraints_json: get(row, "constraints_json")?,
         priority: get(row, "priority")?,
         created_at: get(row, "created_at")?,
@@ -283,6 +284,9 @@ pub(crate) fn approval_request(row: &SqliteRow) -> MastResult<ApprovalRequest> {
         call_hash: get(row, "call_hash")?,
         sanitized_args_json: get(row, "sanitized_args_json")?,
         full_args_enc: get::<Option<Vec<u8>>>(row, "full_args_enc")?.map(SecretBytes::new),
+        approval_mode: parse_enum(row, "approval_mode", ApprovalMode::parse)?,
+        approval_proof_enc: get::<Option<Vec<u8>>>(row, "approval_proof_enc")?
+            .map(SecretBytes::new),
         status: parse_enum(row, "status", ApprovalStatus::parse)?,
         decision_scope: parse_opt_enum(row, "decision_scope", DecisionScope::parse)?,
         decided_by_user_id: opt_id(row, "decided_by_user_id")?,

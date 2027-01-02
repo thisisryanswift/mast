@@ -2024,18 +2024,24 @@ impl AuditRecord<'_> {
                 }
             }
 
-            Self::ApprovalRequested { target, approval } => Row {
-                event_type: "approval.requested",
-                decision: Ask,
-                reason: "approval required",
-                scope: Scope::call(target).capability(rescrub_capability(&approval.capability)),
-                meta: json!({
+            Self::ApprovalRequested { target, approval } => {
+                let mut meta = json!({
                     "approval_id": approval.id,
                     "grant_id": approval.grant_id,
                     "call_hash": hex(&approval.call_hash),
                     "expires_at": approval.expires_at,
-                }),
-            },
+                });
+                if approval.approval_mode != ApprovalMode::Any {
+                    meta["approval_mode"] = approval.approval_mode.as_str().into();
+                }
+                Row {
+                    event_type: "approval.requested",
+                    decision: Ask,
+                    reason: "approval required",
+                    scope: Scope::call(target).capability(rescrub_capability(&approval.capability)),
+                    meta,
+                }
+            }
             Self::ApprovalArgsTooLarge {
                 target,
                 capability,
@@ -2503,10 +2509,14 @@ fn rules_meta(rules: &[PolicyRule]) -> Value {
     rules
         .iter()
         .map(|rule| {
-            json!({
+            let mut entry = json!({
                 "capability": safe_rule_capability(&rule.capability),
                 "effect": rule.effect.as_str(),
-            })
+            });
+            if rule.approval_mode != ApprovalMode::Any {
+                entry["approval_mode"] = rule.approval_mode.as_str().into();
+            }
+            entry
         })
         .collect()
 }

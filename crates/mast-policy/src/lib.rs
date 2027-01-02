@@ -15,8 +15,8 @@ pub use access::{
 };
 pub use args_inspect::{ArgsInspection, escape_hidden_chars, inspect_call, inspect_call_args};
 pub use evaluator::{
-    PolicyDecision, PolicyInput, capability_matches, constraints_match, escape_capability,
-    evaluate_policy, is_glob, validate_constraints_json,
+    PolicyDecision, PolicyInput, capability_matches, constraints_match, effective_ask_mode,
+    escape_capability, evaluate_policy, is_glob, validate_constraints_json,
 };
 pub use mast_core::compute_call_hash;
 pub use mast_core::scrubber;

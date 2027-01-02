@@ -53,6 +53,8 @@ struct ManifestRule {
     capability: String,
     effect: String,
     #[serde(default)]
+    approval_mode: Option<String>,
+    #[serde(default)]
     constraints: Option<Map<String, Value>>,
     priority: Option<i64>,
 }
@@ -707,6 +709,9 @@ async fn apply_grants(
                     "capability": r.capability,
                     "effect": r.effect,
                 });
+                if let Some(mode) = &r.approval_mode {
+                    obj["approval_mode"] = json!(mode);
+                }
                 if let Some(c) = &r.constraints {
                     obj["constraints"] = Value::Object(c.clone());
                 }

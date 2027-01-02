@@ -2,6 +2,7 @@
 
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use mast_core::*;
+use mast_jit::VerifiedApprovalProof;
 use sha2::{Digest, Sha256};
 
 /// Changes with every write of a Credential.
@@ -19,6 +20,8 @@ pub struct UpstreamAuthHeader {
     pub header: Option<(HeaderName, HeaderValue)>,
     pub credential_id: Option<CredentialId>,
     pub(crate) generation: Option<Generation>,
+    /// Single-use WebAuthn Passkey approval proof (`X-MAST-Approval-Proof`) for this call only.
+    pub(crate) approval_proof: Option<VerifiedApprovalProof>,
 }
 
 impl UpstreamAuthHeader {
@@ -28,6 +31,7 @@ impl UpstreamAuthHeader {
             header: None,
             credential_id: None,
             generation: None,
+            approval_proof: None,
         }
     }
 
@@ -39,7 +43,27 @@ impl UpstreamAuthHeader {
             header: Some((name, value)),
             credential_id: Some(credential.id.clone()),
             generation: Some(Generation::of(credential)),
+            approval_proof: None,
         })
+    }
+
+    pub(crate) fn with_approval_proof(
+        mut self,
+        approval_proof: Option<VerifiedApprovalProof>,
+    ) -> Self {
+        self.approval_proof = approval_proof;
+        self
+    }
+
+    /// Clones only the upstream Credential header, leaving out any single-use approval proof
+    /// (for example during lazy MCP session `initialize` handshakes).
+    pub(crate) fn without_approval_proof(&self) -> Self {
+        Self {
+            header: self.header.clone(),
+            credential_id: self.credential_id.clone(),
+            generation: self.generation,
+            approval_proof: None,
+        }
     }
 
     pub(crate) fn bearer(credential: &Credential, token: &str) -> MastResult<Self> {

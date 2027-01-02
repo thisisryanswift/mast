@@ -369,4 +369,55 @@ describe("MastAdminClient", () => {
       `POST ${BASE}/api/v1/auth/mfa/passkey/finish`,
     ]);
   });
+
+  it("calls the Passkey approval proof endpoints and preserves approval_mode on Grant rules", async () => {
+    const fetch = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(json(200, { grant: { id: "g1" } }))
+      .mockResolvedValueOnce(
+        json(200, {
+          challenge_id: "ap-ch-1",
+          publicKey: { challenge: "det-ch", userVerification: "required" },
+          proof_challenge: {
+            v: 1,
+            domain: "mast.approval-proof.v1",
+            aud: "https://mcp.example.com",
+            approval_id: "ap/1",
+            expires_at: 1_700_000_060_000,
+            capability: "delete_record",
+            call_hash: "a".repeat(128),
+          },
+        }),
+      )
+      .mockResolvedValueOnce(json(200, { approval: { id: "ap/1", status: "approved" }, lease_id: "l1" }));
+    const c = new MastAdminClient({ baseUrl: BASE, sessionCookie: "s", fetch });
+
+    await c.putGrantRules("g1", {
+      rules: [{ capability: "delete_record", effect: "ask", approval_mode: "once_passkey", priority: 10 }],
+    });
+    const start = await c.passkeyApproveStart("ap/1");
+    expect(start.proof_challenge.aud).toBe("https://mcp.example.com");
+    await c.passkeyApproveFinish("ap/1", {
+      challenge_id: start.challenge_id,
+      credential: { id: "cred-1", type: "public-key" },
+      vault_master_password: "secret-vault-password",
+    });
+
+    expect(fetch.mock.calls.map(([u, i]) => `${i!.method} ${u}`)).toEqual([
+      `PUT ${BASE}/api/v1/grants/g1/rules`,
+      `POST ${BASE}/api/v1/approvals/ap%2F1/passkey-approve/start`,
+      `POST ${BASE}/api/v1/approvals/ap%2F1/passkey-approve/finish`,
+    ]);
+    expect(JSON.parse(fetch.mock.calls[0]![1]!.body as string)).toEqual({
+      rules: [{ capability: "delete_record", effect: "ask", approval_mode: "once_passkey", priority: 10 }],
+    });
+    expect(JSON.parse(fetch.mock.calls[2]![1]!.body as string)).toEqual({
+      challenge_id: "ap-ch-1",
+      credential: { id: "cred-1", type: "public-key" },
+      vault_master_password: "secret-vault-password",
+    });
+    for (const [, init] of fetch.mock.calls) {
+      expect(new Headers(init!.headers).get("x-mast-csrf")).toBe("1");
+    }
+  });
 });

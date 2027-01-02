@@ -26,6 +26,7 @@ use serde_json::Value;
 
 use crate::coordinator::PendingApproval;
 use crate::hook::{JitApprovalHook, JitCallContext, JitResolution};
+use crate::proof::VerifiedApprovalProof;
 
 /// A call of an Agent that was authenticated and holds an active Grant, as of `now_ms`.
 pub struct CapabilityCall<'a> {
@@ -104,6 +105,9 @@ pub enum CapabilityDecision<T> {
 pub struct AuthorizedCall<T> {
     pub payload: T,
     pub record: CallRecord,
+    /// Single-use WebAuthn Passkey approval proof (`X-MAST-Approval-Proof`) consumed alongside
+    /// the Lease, if the call was approved via `once_passkey`.
+    pub approval_proof: Option<VerifiedApprovalProof>,
 }
 
 /// Leaves out the payload, which holds Credential material.
@@ -190,6 +194,7 @@ pub async fn decide_capability<S: Store + ?Sized, T>(
         redaction: call.service.audit_redaction_mode,
         record: CallRecord::undecided(call.capability, shown, call.service.audit_redaction_mode),
         credential_id: None,
+        approval_proof: None,
     };
     decision.run(jit, prepare).await
 }
@@ -240,6 +245,8 @@ struct Decision<'a, S: ?Sized> {
     record: CallRecord,
     /// The one that `prepare` came up with.
     credential_id: Option<CredentialId>,
+    /// Any single-use Passkey approval proof consumed with the Lease.
+    approval_proof: Option<VerifiedApprovalProof>,
 }
 
 /// `prepare` is always passed on by value, so no path can run it twice.
@@ -267,7 +274,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 Ok(current) => current,
                 Err(denied) => return Ok(denied),
             };
-            if self.claim(&leases, &current).await? {
+            if self.claim(jit, &leases, &current).await? {
                 return Ok(self.allowed(payload));
             }
             // Another call used it up, or it expired or was revoked.
@@ -353,7 +360,12 @@ impl<S: Store + ?Sized> Decision<'_, S> {
     /// Spends one of `leases`, which were found before the recheck that returned `checked`, and
     /// records the call as allowed in the same transaction. `false`, and nothing is recorded, if
     /// none is left, or if anything that was checked is different by now.
-    async fn claim(&mut self, leases: &[LeaseRef], checked: &Current) -> MastResult<bool> {
+    async fn claim(
+        &mut self,
+        jit: &dyn JitApprovalHook,
+        leases: &[LeaseRef],
+        checked: &Current,
+    ) -> MastResult<bool> {
         self.rescrub().await?;
         let now = self.now();
         let on_lease = |lease: &EphemeralLease| CallRecord {
@@ -376,10 +388,38 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             now_ms: now,
         };
         let claimed = self.store.claim_lease_with_audit(claim, &allowed).await?;
-        let Some(lease) = claimed else {
+        let Some(claimed) = claimed else {
             return Ok(false);
         };
-        self.record = on_lease(&lease);
+        let policy_requires_proof = matches!(
+            checked.policy,
+            PolicyDecision::Ask { approval_mode, .. } if approval_mode.requires_passkey_proof()
+        );
+        let proof_required = claimed.proof_required || policy_requires_proof;
+        let check_now = self.now().max(claimed.claimed_at);
+        match &claimed.approval_proof_enc {
+            Some(sealed) => {
+                let opened = jit.open_approval_proof(
+                    &claimed.lease.approval_request_id,
+                    &self.call_hash,
+                    sealed,
+                    check_now,
+                )?;
+                if proof_required && opened.is_none() {
+                    return Err(MastError::Forbidden(
+                        "Passkey approval proof is required for this capability".into(),
+                    ));
+                }
+                self.approval_proof = opened;
+            }
+            None if proof_required => {
+                return Err(MastError::Forbidden(
+                    "Passkey approval proof is missing or expired".into(),
+                ));
+            }
+            None => {}
+        }
+        self.record = on_lease(&claimed.lease);
         Ok(true)
     }
 
@@ -425,7 +465,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
             } => {
                 self.record.approval = Some(approval_id.clone());
                 match prepare {
-                    Some(prepare) => self.after_hold(approval_id, lease_id, prepare).await,
+                    Some(prepare) => self.after_hold(jit, approval_id, lease_id, prepare).await,
                     None => self.lease_gone().await,
                 }
             }
@@ -456,6 +496,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
     /// The hold can last a minute, and the approver decided about the call as it was before.
     async fn after_hold<T>(
         &mut self,
+        jit: &dyn JitApprovalHook,
         approval: ApprovalRequestId,
         lease: Option<LeaseId>,
         prepare: impl Prepare<T>,
@@ -478,7 +519,7 @@ impl<S: Store + ?Sized> Decision<'_, S> {
                 lease_id,
                 approval_id: approval,
             };
-            if self.claim(&[lease], &current).await? {
+            if self.claim(jit, &[lease], &current).await? {
                 return Ok(self.allowed(payload));
             }
         }
@@ -651,10 +692,11 @@ impl<S: Store + ?Sized> Decision<'_, S> {
     }
 
     /// Only for a call that is on record as allowed.
-    fn allowed<T>(&self, payload: T) -> CapabilityDecision<T> {
+    fn allowed<T>(&mut self, payload: T) -> CapabilityDecision<T> {
         CapabilityDecision::Allowed(AuthorizedCall {
             payload,
             record: self.record.clone(),
+            approval_proof: self.approval_proof.take(),
         })
     }
 

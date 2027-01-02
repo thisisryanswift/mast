@@ -7,8 +7,9 @@ import {
   type FormEvent,
   type RefObject,
 } from "react";
-import { Fingerprint, Plus, Trash2 } from "lucide-react";
+import { ChevronDown, Fingerprint, KeyRound, Plus, Trash2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { CopyButton } from "@/components/CopyButton";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -91,6 +92,7 @@ export function PasskeysRow({
   const [label, setLabel] = useState("");
   const [authType, setAuthType] = useState<PasskeyAuthenticatorType>("any");
   const [deleting, setDeleting] = useState<PasskeyDto | null>(null);
+  const [expandedKeyId, setExpandedKeyId] = useState<string | null>(null);
   const { busy, error, setError, attempt } = useAccountChange();
   const restoreRegisterFocus = useRef(false);
 
@@ -197,59 +199,140 @@ export function PasskeysRow({
             aria-label="Registered Passkeys"
             className="mt-3 divide-y divide-border/70 rounded-sm border border-border bg-bg/45"
           >
-            {passkeys.map((p) => (
-              <li
-                key={p.id}
-                aria-label={`Passkey ${p.label}`}
-                className="flex items-start justify-between gap-3 px-3 py-2.5 text-sm"
-              >
-                <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                  <Fingerprint className="mt-0.5 h-4 w-4 shrink-0 text-muted" aria-hidden />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="min-w-0 break-words [overflow-wrap:anywhere] font-medium text-fg">
-                        {p.label}
-                      </span>
-                      <Badge tone="neutral">{coseAlgLabel(p.cose_alg)}</Badge>
-                    </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
-                      <span>
-                        {p.last_used_at ? (
-                          <>
-                            Last used{" "}
-                            <time
-                              dateTime={new Date(p.last_used_at).toISOString()}
-                              title={formatTime(p.last_used_at)}
-                            >
-                              {relativeTime(p.last_used_at)}
+            {passkeys.map((p) => {
+              const hasVerificationMaterial = Boolean(p.public_key_pem || p.credential_id || p.rp_id);
+              const isExpanded = expandedKeyId === p.id;
+              return (
+                <li
+                  key={p.id}
+                  aria-label={`Passkey ${p.label}`}
+                  className="flex flex-col gap-2.5 px-3 py-2.5 text-sm"
+                >
+                  <div className="flex items-start justify-between gap-2 sm:gap-3">
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                      <Fingerprint className="mt-0.5 h-4 w-4 shrink-0 text-muted" aria-hidden />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="min-w-0 break-words [overflow-wrap:anywhere] font-medium text-fg">
+                            {p.label}
+                          </span>
+                          <Badge tone="neutral">{coseAlgLabel(p.cose_alg)}</Badge>
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
+                          <span>
+                            {p.last_used_at ? (
+                              <>
+                                Last used{" "}
+                                <time
+                                  dateTime={new Date(p.last_used_at).toISOString()}
+                                  title={formatTime(p.last_used_at)}
+                                >
+                                  {relativeTime(p.last_used_at)}
+                                </time>
+                              </>
+                            ) : (
+                              "Never used"
+                            )}
+                          </span>
+                          <span aria-hidden>·</span>
+                          <span>
+                            Added{" "}
+                            <time dateTime={new Date(p.created_at).toISOString()} title={formatTime(p.created_at)}>
+                              {relativeTime(p.created_at)}
                             </time>
-                          </>
-                        ) : (
-                          "Never used"
-                        )}
-                      </span>
-                      <span aria-hidden>·</span>
-                      <span>
-                        Added{" "}
-                        <time dateTime={new Date(p.created_at).toISOString()} title={formatTime(p.created_at)}>
-                          {relativeTime(p.created_at)}
-                        </time>
-                      </span>
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {hasVerificationMaterial && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="min-h-11 min-w-11 shrink-0 gap-1 px-2 text-xs text-muted hover:text-fg md:min-h-8 md:min-w-0"
+                          aria-expanded={isExpanded}
+                          aria-label={`Verification key for ${p.label}`}
+                          onClick={() => setExpandedKeyId(isExpanded ? null : p.id)}
+                        >
+                          <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                          <span className="sr-only sm:not-sr-only">Verification key</span>
+                          <ChevronDown
+                            className={cn("h-3.5 w-3.5 shrink-0 transition-transform", isExpanded && "rotate-180")}
+                            aria-hidden
+                          />
+                        </Button>
+                      )}
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="h-11 w-11 shrink-0 text-muted hover:text-deny-ink sm:h-8 sm:w-8"
+                        aria-label={`Delete Passkey ${p.label}`}
+                        disabled={busy}
+                        onClick={() => setDeleting(p)}
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden />
+                      </Button>
                     </div>
                   </div>
-                </div>
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  className="h-11 w-11 shrink-0 text-muted hover:text-deny-ink sm:h-8 sm:w-8"
-                  aria-label={`Delete Passkey ${p.label}`}
-                  disabled={busy}
-                  onClick={() => setDeleting(p)}
-                >
-                  <Trash2 className="h-4 w-4" aria-hidden />
-                </Button>
-              </li>
-            ))}
+
+                  {hasVerificationMaterial && isExpanded && (
+                    <div
+                      aria-label={`Verification key details for ${p.label}`}
+                      className="flex min-w-0 flex-col gap-2.5 rounded-sm border border-border/75 bg-surface p-3 text-xs"
+                    >
+                      <p className="text-muted">
+                        Public verification parameters for independent upstream{" "}
+                        <code className="font-mono text-fg">X-MAST-Approval-Proof</code> checks:
+                      </p>
+                      {p.rp_id && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <span className="font-medium text-muted">RP ID</span>
+                            <code className="mt-0.5 block break-all font-mono text-fg">{p.rp_id}</code>
+                          </div>
+                          <CopyButton
+                            value={p.rp_id}
+                            label="Copy RP ID"
+                            variant="ghost"
+                            className="min-h-11 shrink-0 md:min-h-8"
+                          />
+                        </div>
+                      )}
+                      {p.credential_id && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+                          <div className="min-w-0 flex-1">
+                            <span className="font-medium text-muted">Credential ID (base64url)</span>
+                            <code className="mt-0.5 block break-all font-mono text-fg">{p.credential_id}</code>
+                          </div>
+                          <CopyButton
+                            value={p.credential_id}
+                            label="Copy Credential ID"
+                            variant="ghost"
+                            className="min-h-11 shrink-0 md:min-h-8"
+                          />
+                        </div>
+                      )}
+                      {p.public_key_pem && (
+                        <div className="flex min-w-0 flex-col gap-1.5 border-t border-border/60 pt-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium text-muted">Public Key (SPKI PEM)</span>
+                            <CopyButton
+                              value={p.public_key_pem}
+                              label="Copy PEM"
+                              variant="ghost"
+                              className="min-h-11 shrink-0 md:min-h-8"
+                            />
+                          </div>
+                          <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-sm border border-border/70 bg-bg p-2.5 font-mono text-[11.5px] leading-relaxed text-fg">
+                            {p.public_key_pem}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
 

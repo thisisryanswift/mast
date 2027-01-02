@@ -32,6 +32,7 @@ fn rule(capability: &str, effect: PolicyEffect) -> PolicyRule {
         grant_id: "grant".into(),
         capability: capability.into(),
         effect,
+        approval_mode: mast_core::ApprovalMode::Any,
         constraints_json: "{}".into(),
         priority: 100,
         created_at: 0,
@@ -774,4 +775,251 @@ fn signed_zero_predicates_match_evaluator_equality() {
         check(&[allow_pos.clone(), deny_int], &[allow_pos]),
         (Change::Same, false, vec![])
     );
+}
+
+#[test]
+fn relaxing_approval_mode_loosens_policy_while_tightening_does_not() {
+    use mast_core::ApprovalMode::{Any, Once, OncePasskey};
+    let with_mode = |mode| PolicyRule {
+        approval_mode: mode,
+        ..rule("get_a", PolicyEffect::Ask)
+    };
+    let any = with_mode(Any);
+    let once = with_mode(Once);
+    let passkey = with_mode(OncePasskey);
+
+    // Tightening any -> once -> once_passkey never loosens.
+    for (before, after) in [(&any, &once), (&once, &passkey), (&any, &passkey)] {
+        let d = diff(
+            ServiceKind::McpRemote,
+            std::slice::from_ref(before),
+            std::slice::from_ref(after),
+        );
+        assert!(!d.loosens, "{before:?} -> {after:?} must not loosen");
+    }
+
+    // Relaxing once_passkey -> once -> any loosens because Leases/promotion or non-Passkey
+    // approvals become permitted.
+    for (before, after) in [(&passkey, &once), (&once, &any), (&passkey, &any)] {
+        let d = diff(
+            ServiceKind::McpRemote,
+            std::slice::from_ref(before),
+            std::slice::from_ref(after),
+        );
+        assert!(d.loosens, "{before:?} -> {after:?} must flag loosening");
+        assert!(
+            d.rules
+                .iter()
+                .any(|r| r.change == RuleChange::Removed && r.loosens),
+            "removed stricter rule must report loosens = true"
+        );
+    }
+
+    // Adding a higher-priority weaker Ask rule while keeping the priority-100 `once_passkey` rule
+    // shadows the stricter rule and MUST flag `loosens = true` (Astra S2).
+    let kept_strict = PolicyRule {
+        id: "strict-100".into(),
+        approval_mode: OncePasskey,
+        priority: 100,
+        ..rule("get_a", PolicyEffect::Ask)
+    };
+    for weaker in [
+        PolicyRule {
+            id: "shadow-exact-any".into(),
+            approval_mode: Any,
+            priority: 10,
+            ..rule("get_a", PolicyEffect::Ask)
+        },
+        PolicyRule {
+            id: "shadow-exact-once".into(),
+            approval_mode: Once,
+            priority: 10,
+            ..rule("get_a", PolicyEffect::Ask)
+        },
+        when(
+            r#"{"arg_equals":{"zone":"staging"}}"#,
+            PolicyRule {
+                id: "shadow-cond-any".into(),
+                approval_mode: Any,
+                priority: 10,
+                ..rule("get_a", PolicyEffect::Ask)
+            },
+        ),
+        PolicyRule {
+            id: "shadow-glob-any".into(),
+            approval_mode: Any,
+            priority: 10,
+            ..rule("get_*", PolicyEffect::Ask)
+        },
+    ] {
+        let after = [kept_strict.clone(), weaker.clone()];
+        let d = diff(
+            ServiceKind::McpRemote,
+            std::slice::from_ref(&kept_strict),
+            &after,
+        );
+        assert!(
+            d.loosens,
+            "higher-priority weaker rule {weaker:?} shadowing {kept_strict:?} must loosen"
+        );
+        assert_eq!(d.tools[0].change, Change::Looser);
+    }
+
+    // Removing or shadowing a stricter conditional Ask guard above an unconditional `any` rule
+    // also loosens.
+    let mixed_before = [
+        PolicyRule {
+            id: "default-any".into(),
+            approval_mode: Any,
+            priority: 100,
+            ..rule("get_a", PolicyEffect::Ask)
+        },
+        when(
+            r#"{"arg_equals":{"zone":"prod"}}"#,
+            PolicyRule {
+                id: "prod-passkey".into(),
+                approval_mode: OncePasskey,
+                priority: 10,
+                ..rule("get_a", PolicyEffect::Ask)
+            },
+        ),
+    ];
+    let dropped_guard = diff(ServiceKind::McpRemote, &mixed_before, &mixed_before[..1]);
+    assert!(dropped_guard.loosens);
+
+    // Adding a LOWER-priority weaker rule beneath `kept_strict` (never reached) or a HIGHER-priority
+    // STRICTER rule above an `any` rule does NOT loosen.
+    let unreachable_weaker = [
+        kept_strict.clone(),
+        PolicyRule {
+            id: "below-200".into(),
+            approval_mode: Any,
+            priority: 200,
+            ..rule("get_a", PolicyEffect::Ask)
+        },
+    ];
+    assert!(
+        !diff(
+            ServiceKind::McpRemote,
+            std::slice::from_ref(&kept_strict),
+            &unreachable_weaker,
+        )
+        .loosens
+    );
+
+    let compare_single = |tool: &str, before: &[PolicyRule], after: &[PolicyRule]| {
+        compare_policies(
+            ServiceKind::McpRemote,
+            Some(PolicyView {
+                unknown: UnknownToolAction::Deny,
+                rules: before,
+            }),
+            PolicyView {
+                unknown: UnknownToolAction::Deny,
+                rules: after,
+            },
+            [tool],
+            Limits::default(),
+        )
+        .unwrap()
+    };
+
+    // Case A (default-deny in-place relaxation): fallback `Deny`, conditional `export`
+    // `ask`/`once_passkey` (`zone=prod`) relaxed to `ask`/`any` with the same condition ->
+    // `loosens == true`, tool `Change::Looser` (and reverse direction is `Tighter`, not looser).
+    let export_prod_passkey = when(
+        r#"{"arg_equals":{"zone":"prod"}}"#,
+        PolicyRule {
+            id: "export-prod-pk".into(),
+            approval_mode: OncePasskey,
+            priority: 100,
+            ..rule("export", PolicyEffect::Ask)
+        },
+    );
+    let export_prod_any = when(
+        r#"{"arg_equals":{"zone":"prod"}}"#,
+        PolicyRule {
+            id: "export-prod-any".into(),
+            approval_mode: Any,
+            priority: 100,
+            ..rule("export", PolicyEffect::Ask)
+        },
+    );
+    let case_a = compare_single(
+        "export",
+        std::slice::from_ref(&export_prod_passkey),
+        std::slice::from_ref(&export_prod_any),
+    );
+    assert!(case_a.loosens);
+    assert_eq!(case_a.tools[0].change, Change::Looser);
+
+    let case_a_reverse = compare_single(
+        "export",
+        std::slice::from_ref(&export_prod_any),
+        std::slice::from_ref(&export_prod_passkey),
+    );
+    assert!(!case_a_reverse.loosens);
+    assert_eq!(case_a_reverse.tools[0].change, Change::Tighter);
+
+    // Case B (default-deny + higher-priority conditional shadow): fallback `Deny`, `export`
+    // `ask`/`once_passkey` (priority 100, `zone=prod`) + added `export` `ask`/`any`
+    // (priority 10, `zone=prod`) -> `loosens == true`, tool `Change::Looser`.
+    let case_b_after = [
+        export_prod_passkey.clone(),
+        when(
+            r#"{"arg_equals":{"zone":"prod"}}"#,
+            PolicyRule {
+                id: "export-prod-shadow".into(),
+                approval_mode: Any,
+                priority: 10,
+                ..rule("export", PolicyEffect::Ask)
+            },
+        ),
+    ];
+    let case_b = compare_single(
+        "export",
+        std::slice::from_ref(&export_prod_passkey),
+        &case_b_after,
+    );
+    assert!(case_b.loosens);
+    assert_eq!(case_b.tools[0].change, Change::Looser);
+
+    // Case B2 (default-any + higher-priority conditional shadow): `get_a` `ask`/`any` (priority 100)
+    // + `get_a` `ask`/`once_passkey` (priority 10, `zone=prod`) + added `get_a` `ask`/`any`
+    // (priority 5, `zone=prod`) -> `loosens == true`, tool `Change::Looser`.
+    let case_b2_after = [
+        mixed_before[0].clone(),
+        mixed_before[1].clone(),
+        when(
+            r#"{"arg_equals":{"zone":"prod"}}"#,
+            PolicyRule {
+                id: "prod-shadow-5".into(),
+                approval_mode: Any,
+                priority: 5,
+                ..rule("get_a", PolicyEffect::Ask)
+            },
+        ),
+    ];
+    let case_b2 = compare_single("get_a", &mixed_before, &case_b2_after);
+    assert!(case_b2.loosens);
+    assert_eq!(case_b2.tools[0].change, Change::Looser);
+
+    // Case C (identical mixed policy must NOT false-alarm): `allow` (`zone=staging`) +
+    // `once_passkey` (`zone=prod`) + unconditional `any` compared to itself ->
+    // `loosens == false`, tool `Change::Same`.
+    let case_c_policy = [
+        when(
+            r#"{"arg_equals":{"zone":"staging"}}"#,
+            PolicyRule {
+                id: "staging-allow".into(),
+                priority: 5,
+                ..rule("get_a", PolicyEffect::Allow)
+            },
+        ),
+        mixed_before[1].clone(),
+        mixed_before[0].clone(),
+    ];
+    let case_c = compare_single("get_a", &case_c_policy, &case_c_policy);
+    assert!(!case_c.loosens);
+    assert_eq!(case_c.tools[0].change, Change::Same);
 }

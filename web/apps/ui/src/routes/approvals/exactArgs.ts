@@ -1,6 +1,13 @@
 import { AnomalyCounts } from "@/lib/argsInspect";
 import { jsonTexts, parseJsonNode, type JsonNode } from "@/lib/jsonNode";
-import type { ApprovalRequestDto } from "@/lib/types";
+import type { ApprovalMode, ApprovalRequestDto } from "@/lib/types";
+
+const MODE_RANK: Record<ApprovalMode, number> = { any: 0, once: 1, once_passkey: 2 };
+function stricterMode(a?: ApprovalMode, b?: ApprovalMode): ApprovalMode {
+  const ma = a ?? "any";
+  const mb = b ?? "any";
+  return MODE_RANK[ma] >= MODE_RANK[mb] ? ma : mb;
+}
 
 /** What can be shown of a request's arguments. Only `exact` ones can be approved. */
 export type ArgsState =
@@ -58,6 +65,7 @@ export function listedState(a: ApprovalRequestDto): string {
   return JSON.stringify([
     a.id,
     a.call_hash_hex,
+    a.approval_mode ?? "any",
     a.status,
     a.vault_locked,
     a.vault_lock_policy,
@@ -85,7 +93,21 @@ export function reconcile(listed: ApprovalRequestDto, loaded: Loaded): ApprovalR
   // At about the same time, either may be the newer one: then a lock counts, whoever saw it.
   const { vault_locked, vault_lock_policy } =
     loaded.basis === listed && older.vault_locked && !newer.vault_locked ? older : newer;
-  const merged = { ...newer, ...state, vault_locked, vault_lock_policy, expires_at: Math.min(newer.expires_at, older.expires_at) };
+  const listedOmittedDetailExact =
+    readArgs(listed).status === "omitted" && readArgs(detail).status === "exact";
+  const approval_mode =
+    listedOmittedDetailExact &&
+    (loaded.basis === listed || (listed.approval_mode ?? "any") === (loaded.basis.approval_mode ?? "any"))
+      ? (detail.approval_mode ?? "any")
+      : stricterMode(newer.approval_mode, older.approval_mode);
+  const merged = {
+    ...newer,
+    ...state,
+    approval_mode,
+    vault_locked,
+    vault_lock_policy,
+    expires_at: Math.min(newer.expires_at, older.expires_at),
+  };
   // Listed forms do not check the stored call, so only a missing one says anything.
   if (!listed.full_args_available && !listed.integrity_error && loaded.basis !== listed) return withoutArgs(merged);
   return {

@@ -494,6 +494,7 @@ impl Fixture {
                 grant_id: grant.id.clone(),
                 capability: capability.into(),
                 effect,
+                approval_mode: ApprovalMode::Any,
                 constraints_json: "{}".into(),
                 priority: 0,
                 created_at: now,

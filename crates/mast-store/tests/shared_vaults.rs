@@ -126,6 +126,8 @@ async fn shared_vault_members_pq_keys_approvers_and_per_user_bundles() {
         call_hash: vec![7; 64],
         sanitized_args_json: "{}".into(),
         full_args_enc: Some(SecretBytes::new(vec![5; 32])),
+        approval_mode: ApprovalMode::Any,
+        approval_proof_enc: None,
         status: ApprovalStatus::Pending,
         decision_scope: None,
         decided_by_user_id: None,

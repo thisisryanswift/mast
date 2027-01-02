@@ -405,6 +405,14 @@ impl ServiceRepo for SqliteStore {
             .await
             .map_err(map_sqlx)?;
             sqlx::query(
+                "UPDATE approval_requests SET approval_proof_enc = NULL \
+                 WHERE service_id = ? AND approval_proof_enc IS NOT NULL",
+            )
+            .bind(s.id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            sqlx::query(
                 "UPDATE ephemeral_leases SET revoked_at = ? WHERE revoked_at IS NULL \
                  AND grant_id IN (SELECT id FROM grants WHERE service_id = ?)",
             )
@@ -538,6 +546,14 @@ impl ServiceRepo for SqliteStore {
             sqlx::query(
                 "UPDATE approval_requests SET status = 'expired', full_args_enc = NULL \
                  WHERE service_id = ? AND status = 'pending'",
+            )
+            .bind(s.id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            sqlx::query(
+                "UPDATE approval_requests SET approval_proof_enc = NULL \
+                 WHERE service_id = ? AND approval_proof_enc IS NOT NULL",
             )
             .bind(s.id.as_str())
             .execute(&mut *tx)

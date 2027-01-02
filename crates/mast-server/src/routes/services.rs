@@ -456,10 +456,15 @@ fn check_static_secret(
         .header_name
         .map(|h| h.trim().to_ascii_lowercase())
         .filter(|h| !h.is_empty());
-    if let Some(header) = &header_name
-        && http::HeaderName::from_bytes(header.as_bytes()).is_err()
-    {
-        return Err(ApiError::validation("static_secret.header_name is invalid"));
+    if let Some(header) = &header_name {
+        if http::HeaderName::from_bytes(header.as_bytes()).is_err() {
+            return Err(ApiError::validation("static_secret.header_name is invalid"));
+        }
+        if header == "x-mast-approval-proof" {
+            return Err(ApiError::validation(
+                "X-MAST-Approval-Proof is reserved for signed Passkey approval proofs",
+            ));
+        }
     }
     let cookie_value = secret.cookie_value.filter(|c| !c.is_empty());
     if let Some(cookie) = &cookie_value {

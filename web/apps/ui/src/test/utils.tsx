@@ -326,9 +326,11 @@ type SimpleRule = RuleRef;
 
 function simpleRule(r: PolicyRuleInput | PolicyRuleDto): SimpleRule {
   const json = "id" in r ? r.constraints_json : r.constraints_json ?? (r.constraints_from ? "{…}" : "{}");
+  const mode = r.effect === "ask" && r.approval_mode && r.approval_mode !== "any" ? r.approval_mode : undefined;
   return {
     capability: r.capability,
     effect: r.effect,
+    ...(mode ? { approval_mode: mode } : {}),
     priority: r.priority ?? 100,
     conditional: json.replace(/\s/g, "") !== "{}",
     pattern: r.capability.includes("*") && !r.capability.includes("\\"),
@@ -359,7 +361,11 @@ export function fakePreview(
     ),
     ...before
       .filter((r) => !after.some(same(r)))
-      .map((r) => ({ ...r, change: "removed" as const, loosens: r.effect === "deny" })),
+      .map((r) => ({
+        ...r,
+        change: "removed" as const,
+        loosens: r.effect === "deny" || (r.effect === "ask" && Boolean(r.approval_mode && r.approval_mode !== "any")),
+      })),
   ];
   const position = (r: SimpleRule) =>
     table.findIndex(({ change: _change, loosens: _loosens, ...entry }) => same(r)(entry));

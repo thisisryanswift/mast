@@ -1224,6 +1224,8 @@ async fn only_one_retry_can_execute_with_an_exact_call_lease() {
         call_hash: call_hash.clone(),
         sanitized_args_json: "{}".into(),
         full_args_enc: None,
+        approval_mode: ApprovalMode::Any,
+        approval_proof_enc: None,
         status: ApprovalStatus::Approved,
         decision_scope: Some(DecisionScope::Once),
         decided_by_user_id: Some(fixture.user.id.clone()),

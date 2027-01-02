@@ -76,7 +76,8 @@ export function createApiClient(opts: ApiClientOptions = {}) {
       path === "/auth/mfa/passkey/finish" ||
       path.startsWith("/auth/passkeys/login/") ||
       path.startsWith("/auth/step-up/") ||
-      path.startsWith("/auth/oidc/");
+      path.startsWith("/auth/oidc/") ||
+      path.endsWith("/passkey-approve/finish");
     if (err.status === 401 && !isUnauthAuthAttempt && unauthorizedHandler) unauthorizedHandler(err);
     throw err;
   };
@@ -277,6 +278,10 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     getApproval: (id: string, signal?: AbortSignal) =>
       get<{ approval: T.ApprovalRequestDto }>(`/approvals/${enc(id)}`, signal),
     decideApproval: (id: string, b: T.DecideRequest) => post<T.DecideResponse>(`/approvals/${enc(id)}/decide`, b),
+    passkeyApproveStart: (id: string, signal?: AbortSignal) =>
+      post<T.PasskeyApproveStartResponse>(`/approvals/${enc(id)}/passkey-approve/start`, undefined, signal),
+    passkeyApproveFinish: (id: string, b: T.PasskeyApproveFinishRequest, signal?: AbortSignal) =>
+      post<T.DecideResponse>(`/approvals/${enc(id)}/passkey-approve/finish`, b, signal),
     /** SSE stream URL for `pending_changed` events (consumed via `EventSource`). */
     approvalsStreamUrl: () => `${base}/approvals/stream`,
     listChannels: () => get<{ channels: T.NotificationChannelDto[] }>("/notifications/channels"),

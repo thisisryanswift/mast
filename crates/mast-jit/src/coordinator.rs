@@ -7,15 +7,15 @@ use std::time::Duration;
 
 use mast_access::vault::{UnlockError, VaultUnlocker};
 use mast_core::{
-    Agent, AgentTokenAttribution, ApprovalActionToken, ApprovalActionTokenId, ApprovalRequest,
-    ApprovalRequestId, ApprovalStatus, AuditRecord, CallArgs, CallTarget, DecisionScope,
-    DecisionVia, EphemeralLease, Grant, LeaseId, MastError, MastResult, NotificationFailure,
-    PolicyEffect, PolicyRule, PolicyRuleId, QuickDecisionAction, Scrubbed, SecretString, Service,
-    UserId, Vault, VaultId, VaultLockPolicy, canonical_json_string, sanitize_token_label,
-    sanitize_token_prefix,
+    Agent, AgentTokenAttribution, ApprovalActionToken, ApprovalActionTokenId, ApprovalMode,
+    ApprovalRequest, ApprovalRequestId, ApprovalStatus, AuditRecord, CallArgs, CallTarget,
+    DecisionScope, DecisionVia, EphemeralLease, Grant, LeaseId, MastError, MastResult,
+    NotificationFailure, PolicyEffect, PolicyRule, PolicyRuleId, QuickDecisionAction, Scrubbed,
+    SecretBytes, SecretString, Service, UserId, Vault, VaultId, VaultLockPolicy,
+    canonical_json_string, sanitize_token_label, sanitize_token_prefix,
 };
 use mast_crypto::Key256;
-use mast_store::{ApprovalDecision, ApprovalOutcome, ReviewedCall, Store};
+use mast_store::{ApprovalDecision, ApprovalOutcome, PasskeyUse, ReviewedCall, Store};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -32,6 +32,9 @@ pub const DEFAULT_HOLD_WINDOW: Duration = Duration::from_secs(60);
 pub const DEFAULT_REQUEST_TTL: Duration = Duration::from_secs(600);
 /// Window an `approve_once` Lease stays claimable for an idempotent retry.
 pub const ONCE_LEASE_WINDOW_MS: i64 = 300_000;
+/// Lifetime (`60s`) of a single-use WebAuthn Passkey approval proof (`X-MAST-Approval-Proof`)
+/// and its paired single-use Lease (`docs/api-contract.md` §16).
+pub const PASSKEY_PROOF_WINDOW_MS: i64 = 60_000;
 /// Maximum `approve_lease` TTL (24h).
 pub const MAX_LEASE_TTL_SECONDS: i64 = 86_400;
 
@@ -161,6 +164,17 @@ pub enum DecisionAction {
     Deny,
 }
 
+/// Cryptographically verified per-request WebAuthn Passkey proof (`once_passkey`).
+#[derive(Clone, Debug)]
+pub struct VerifiedPasskeyApproval {
+    /// Sealed `X-MAST-Approval-Proof` envelope bound to `(approval_id, call_hash)`.
+    pub approval_proof_enc: SecretBytes,
+    /// Proof & single-use Lease expiry timestamp signed inside the WebAuthn challenge.
+    pub expires_at: i64,
+    /// Verified Passkey counter/state update to commit in the same `BEGIN IMMEDIATE` transaction.
+    pub passkey_use: PasskeyUse,
+}
+
 #[derive(Clone, Debug)]
 pub struct DecideInput {
     pub approval_id: ApprovalRequestId,
@@ -173,6 +187,8 @@ pub struct DecideInput {
     /// For a member with a `user_pq_wrapped` Vault Key wrapper this is their own
     /// account password; otherwise it is the Vault master password.
     pub vault_master_password: Option<SecretString>,
+    /// Verified per-request WebAuthn Passkey proof for `once_passkey` approvals.
+    pub passkey_approval: Option<VerifiedPasskeyApproval>,
 }
 
 #[derive(Clone, Debug)]
@@ -456,7 +472,16 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     });
                 }
 
-                // 4. Persist the durable ticket: scrubbed arguments, and the exact ones sealed.
+                // 4. Persist the durable ticket: scrubbed arguments, exact ones sealed, and
+                // snapshotted matching rule `approval_mode`.
+                let current_rules = self.store.list_policy_rules(&grant.id).await?;
+                let approval_mode = mast_policy::effective_ask_mode(
+                    &grant,
+                    &current_rules,
+                    &capability,
+                    args.value(),
+                    now_ms,
+                );
                 let sanitized = mast_policy::scrub_arguments(
                     summary_args.as_ref().unwrap_or(args.value()),
                     service.audit_redaction_mode,
@@ -492,6 +517,8 @@ impl<S: Store + 'static> JitCoordinator<S> {
                     call_hash: call_hash.clone(),
                     sanitized_args_json: sanitized.to_string(),
                     full_args_enc: Some(full_args_enc),
+                    approval_mode,
+                    approval_proof_enc: None,
                     status: ApprovalStatus::Pending,
                     decision_scope: None,
                     decided_by_user_id: None,
@@ -697,16 +724,81 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 "lease ttl_seconds must be between 1 and {MAX_LEASE_TTL_SECONDS}"
             )));
         }
+        if approving && !service.enabled {
+            return Err(MastError::ServiceDisabled("service is disabled".into()));
+        }
         if approving
             && (grant.revoked_at.is_some() || grant.expires_at.is_some_and(|e| e <= now_ms))
         {
             return Err(MastError::Forbidden("grant is no longer active".into()));
         }
 
-        let reviewed = if approving {
-            Some(self.reviewed_call(&approval)?)
+        let (reviewed, current_rules) = if approving {
+            let (reviewed, exact_args) = self.reviewed_call_with_args(&approval)?;
+            let current_rules = self.store.list_policy_rules(&grant.id).await?;
+            let current_mode = mast_policy::effective_ask_mode(
+                &grant,
+                &current_rules,
+                &reviewed.capability,
+                &exact_args,
+                now_ms,
+            );
+            // Enforce the stricter of the snapshotted mode and the Grant's current matching rule.
+            let effective_mode = approval.approval_mode.max(current_mode);
+            // Refuse capability-wide Leases and permanent Allow promotion if ANY Ask rule covering
+            // this capability (even one constrained to different arguments) forbids broader scope,
+            // so a Lease or promoted Allow rule can never shadow a constrained `once`/`once_passkey` rule.
+            let capability_restricted_mode = current_rules
+                .iter()
+                .filter(|rule| {
+                    rule.grant_id == grant.id
+                        && rule.effect == PolicyEffect::Ask
+                        && mast_policy::capability_matches(&rule.capability, &reviewed.capability)
+                })
+                .map(|rule| rule.approval_mode)
+                .max()
+                .unwrap_or(ApprovalMode::Any);
+            let scope_mode = effective_mode.max(capability_restricted_mode);
+            if !scope_mode.allows_broader_scope()
+                && matches!(
+                    input.decision,
+                    DecisionAction::ApproveLease { .. } | DecisionAction::PromoteAllow
+                )
+            {
+                return Err(MastError::Forbidden(format!(
+                    "Policy Rule approval_mode '{}' permits single-call approval only; leases and allow promotion are disabled",
+                    scope_mode.as_str()
+                )));
+            }
+            if effective_mode.requires_passkey_proof() {
+                if input.via == DecisionVia::QuickAction {
+                    return Err(MastError::Forbidden(
+                        "Policy Rule approval_mode 'once_passkey' cannot be approved via notification quick actions"
+                            .into(),
+                    ));
+                }
+                if input.passkey_approval.is_none() || input.via != DecisionVia::PasskeyProof {
+                    return Err(MastError::Forbidden(
+                        "Policy Rule approval_mode 'once_passkey' requires a fresh per-request Passkey assertion"
+                            .into(),
+                    ));
+                }
+            }
+            if let Some(proof) = &input.passkey_approval {
+                if input.decision != DecisionAction::ApproveOnce
+                    || input.via != DecisionVia::PasskeyProof
+                {
+                    return Err(MastError::Validation(
+                        "Passkey approval proof is only valid for approve_once".into(),
+                    ));
+                }
+                if proof.expires_at <= now_ms {
+                    return Err(already_decided());
+                }
+            }
+            (Some(reviewed), Some(current_rules))
         } else {
-            None
+            (None, None)
         };
 
         // 2. Unlock + Approve: verify the password before deciding, but only publish the
@@ -792,46 +884,73 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 created_at: now_ms,
             })
         };
-        let once_lease = || {
-            new_lease(
-                Some(approval.call_hash.clone()),
-                Some(1),
-                now_ms + ONCE_LEASE_WINDOW_MS,
-            )
+        let once_expires_at = input
+            .passkey_approval
+            .as_ref()
+            .map_or(now_ms + ONCE_LEASE_WINDOW_MS, |p| p.expires_at);
+        let once_lease = || new_lease(Some(approval.call_hash.clone()), Some(1), once_expires_at);
+        let (approval_proof_enc, passkey_use) = match input.passkey_approval {
+            Some(proof) => (
+                Some(proof.approval_proof_enc),
+                Some(Box::new(proof.passkey_use)),
+            ),
+            None => (None, None),
         };
-        let approved = |reviewed, scope, lease, promoted_rule| ApprovalOutcome::Approved {
+        let approved = |reviewed,
+                        scope,
+                        lease,
+                        promoted_rule,
+                        expected_rules,
+                        approval_proof_enc,
+                        passkey_use| ApprovalOutcome::Approved {
             reviewed: Box::new(reviewed),
             scope,
             lease,
             upstream_url: service.upstream_url.clone(),
             promoted_rule,
+            expected_rules,
+            approval_proof_enc,
+            passkey_use,
         };
         let outcome = match (input.decision, reviewed) {
             (DecisionAction::Deny, _) | (_, None) => ApprovalOutcome::Denied,
-            (DecisionAction::ApproveOnce, Some(reviewed)) => {
-                approved(reviewed, DecisionScope::Once, once_lease(), None)
-            }
+            (DecisionAction::ApproveOnce, Some(reviewed)) => approved(
+                reviewed,
+                DecisionScope::Once,
+                once_lease(),
+                None,
+                current_rules,
+                approval_proof_enc,
+                passkey_use,
+            ),
             (DecisionAction::ApproveLease { ttl_seconds }, Some(reviewed)) => approved(
                 reviewed,
                 DecisionScope::Lease,
                 new_lease(None, None, now_ms + ttl_seconds * 1000),
+                None,
+                current_rules,
+                None,
                 None,
             ),
             (DecisionAction::PromoteAllow, Some(reviewed)) => approved(
                 reviewed,
                 DecisionScope::PromoteAllow,
                 once_lease(),
-                Some(PolicyRule {
+                Some(Box::new(PolicyRule {
                     id: PolicyRuleId::new(),
                     grant_id: grant.id.clone(),
                     // The Agent chose this name: allow it literally, never as a wildcard.
                     capability: mast_policy::escape_capability(&exact_capability),
                     effect: PolicyEffect::Allow,
+                    approval_mode: ApprovalMode::Any,
                     constraints_json: "{}".into(),
                     priority: 0,
                     created_at: now_ms,
                     updated_at: now_ms,
-                }),
+                })),
+                current_rules,
+                None,
+                None,
             ),
         };
         let approved = match &outcome {
@@ -920,7 +1039,10 @@ impl<S: Store + 'static> JitCoordinator<S> {
 
     /// What the approver of `approval` was shown. Fails if they cannot have seen the exact
     /// arguments: then only denying is left.
-    fn reviewed_call(&self, approval: &ApprovalRequest) -> MastResult<ReviewedCall> {
+    fn reviewed_call_with_args(
+        &self,
+        approval: &ApprovalRequest,
+    ) -> MastResult<(ReviewedCall, Value)> {
         let Some(full_args_enc) = approval.full_args_enc.clone() else {
             return Err(MastError::Conflict(
                 "the exact arguments of this request are not available, so it can only be \
@@ -938,11 +1060,15 @@ impl<S: Store + 'static> JitCoordinator<S> {
                         .into(),
                 )
             })?;
-        Ok(ReviewedCall {
-            capability: call.capability,
-            call_hash: approval.call_hash.clone(),
-            full_args_enc,
-        })
+        let args = call.args.value().clone();
+        Ok((
+            ReviewedCall {
+                capability: call.capability,
+                call_hash: approval.call_hash.clone(),
+                full_args_enc,
+            },
+            args,
+        ))
     }
 
     async fn dispatch_alerts(
@@ -996,6 +1122,7 @@ impl<S: Store + 'static> JitCoordinator<S> {
                 (
                     ApprovalRequest {
                         full_args_enc: None,
+                        approval_proof_enc: None,
                         ..approval.clone()
                     },
                     vault.clone(),
@@ -1013,7 +1140,8 @@ impl<S: Store + 'static> JitCoordinator<S> {
                         &approval,
                         &user_id,
                         url,
-                        alert.allows_approve_once(),
+                        alert.allows_approve_once()
+                            && !approval.approval_mode.requires_passkey_proof(),
                         now_ms,
                     )
                     .await;

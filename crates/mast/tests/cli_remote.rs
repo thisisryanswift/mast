@@ -1149,6 +1149,8 @@ async fn add_lease(store: &SqliteStore) -> mast_core::EphemeralLease {
         call_hash: vec![0; 64],
         sanitized_args_json: "{}".into(),
         full_args_enc: None,
+        approval_mode: ApprovalMode::Any,
+        approval_proof_enc: None,
         status: ApprovalStatus::Pending,
         decision_scope: None,
         decided_by_user_id: None,
