@@ -1137,7 +1137,7 @@ For an MCP call on a `Service` (`tools/call` with `capability = "<tool_name>"`, 
 ```text
 "mast-call-v2\0" || utf8(agent_id) || "\0" || utf8(service_id) || "\0" || utf8(capability) || "\0" || utf8(canonical_call_args_json)
 ```
-where `canonical_call_args_json` serializes the JSON arguments object (defaulting to `"{}"` when `arguments` is omitted on `tools/call` / `prompts/get`, and always `"{}"` on `resources/read` whose URI is carried in `capability`) with:
+where `canonical_call_args_json` serializes the JSON arguments object (defaulting to `"{}"` when `arguments` is omitted on `tools/call` or `prompts/get`, and `{"uri":"<uri>"}` on `resources/read`, where `<uri>` is covered both in `capability` as `"resource:<uri>"` and as the single `uri` field in `call_args`) with:
 - Object keys sorted lexicographically by **UTF-16 code units (RFC 8785 §3.2.3)** — NOT UTF-8 byte order (for example, `U+1F600` (`0xD83D 0xDE00`) sorts before `U+E000` (`0xE000`)), with no insignificant whitespace;
 - Strings escaped per RFC 8259 (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and lowercase `\u00xx` for other control characters `< U+0020`);
 - Number tokens copied verbatim as parsed from the received JSON-RPC request body (preserving exact 64-bit integer digits and exact distinction between integer `0`, positive float `0.0`, and negative float `-0.0`, so `-0.0` serializes as `"-0.0"` rather than `"0"`).
@@ -1175,7 +1175,7 @@ type ApprovalProofEnvelope = {
 An upstream MCP server configured with trusted `(credential_id, rp_id, allowed_mast_origins, public_key_pem)` exported from `GET /api/v1/auth/me` (or `/account` → **Passkeys → Verification key**) verifies an incoming MCP request (`tools/call`, `resources/read`, or `prompts/get`) completely offline without contacting MAST:
 1. Base64url-decode `X-MAST-Approval-Proof` and parse the JSON envelope. Reject unless `v === 1` and `domain === "mast.approval-proof.v1"`.
 2. Check `aud === expected_upstream_origin`, `now_ms < expires_at`, and `capability` matches the invoked capability (`rpc.params.name` for `tools/call`, `"resource:" + rpc.params.uri` for `resources/read`, or `"prompt:" + rpc.params.name` for `prompts/get`).
-3. Recompute `call_hash` from `(agent_id, service_id, capability, canonical_call_args_json)` using RFC 8785 UTF-16 code-unit key sorting (defaulting to `"{}"` when `arguments` is omitted or for `resources/read`) and require exact match with `proof.call_hash`.
+3. Recompute `call_hash` from `(agent_id, service_id, capability, canonical_call_args_json)` using RFC 8785 UTF-16 code-unit key sorting (`"{}"` when `arguments` is omitted on `tools/call` or `prompts/get`, and `{"uri":"<rpc.params.uri>"}` for `resources/read`) and require exact match with `proof.call_hash`.
 4. Rebuild the RFC 8785 canonical challenge JSON string `{"approval_id":...,"aud":...,"call_hash":...,"capability":...,"domain":"mast.approval-proof.v1","expires_at":...,"v":1}` and compute `expected_challenge = base64url_no_pad(SHA-256(utf8(canonical_challenge_json)))`.
 5. Base64url-decode `client_data_json`, parse as UTF-8 JSON, and require `type === "webauthn.get"`, `crossOrigin !== true`, `origin` in `allowed_mast_origins`, and `challenge === expected_challenge`.
 6. Base64url-decode `authenticator_data` (must be `>= 37` bytes), require `authenticator_data[0..32] === SHA-256(utf8(rp_id))`, require `(authenticator_data[32] & 0x01) !== 0` (`UP=1`), and require `(authenticator_data[32] & 0x04) !== 0` (`UV=1`).

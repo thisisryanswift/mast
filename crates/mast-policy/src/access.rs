@@ -640,33 +640,6 @@ fn has_strict_ask_mode(old: &Side<'_>, new: &Side<'_>, capability: &str) -> bool
         .any(|r| r.effect == PolicyEffect::Ask && r.approval_mode != ApprovalMode::Any)
 }
 
-/// Inspects the `(unconditional_rank, conditional_rules)` of `side` for `capability` in
-/// precedence order ahead of the first unconditional rule, ignoring unsatisfiable `When::Never` rules.
-fn mode_profile<'a>(
-    side: &'a Side<'a>,
-    unknown: UnknownToolAction,
-    capability: &str,
-) -> (u8, Vec<(u8, &'a str)>) {
-    let mut covering: Vec<_> = side.index.covering(capability).collect();
-    covering.sort_by_key(|i| precedence(&side.index.rules[*i]));
-    let mut unconditional_rank = fallback_mode_rank(unknown);
-    let mut conditional = Vec::new();
-    for i in covering {
-        if matches!(side.compiled[i].when, When::Never) {
-            continue;
-        }
-        let rule = &side.index.rules[i];
-        let rank = rule_mode_rank(rule);
-        if matches!(side.compiled[i].when, When::Always) {
-            unconditional_rank = rank;
-            break;
-        }
-        conditional.push((rank, rule.constraints_json.as_str()));
-    }
-    conditional.retain(|(rank, _)| *rank != unconditional_rank);
-    (unconditional_rank, conditional)
-}
-
 /// Whether `new` relaxes an `Ask` rule's `approval_mode` compared to `old` on `capability`
 /// (e.g. `once_passkey -> once/any`, including via a newly added higher-priority weaker `Ask` rule
 /// or by removing/shadowing a stricter conditional `Ask` guard).
@@ -680,41 +653,40 @@ fn ask_mode_relaxed_on_capability(
     if !has_strict_ask_mode(old, new, capability) {
         return false;
     }
-    let (old_default, old_cond) = mode_profile(old, old_unknown, capability);
-    let (new_default, new_cond) = mode_profile(new, new_unknown, capability);
-    // `Allow` (4) and `Deny` (0) transitions are already handled by `admits_more`; here we look
-    // strictly for Ask->Ask relaxations (ranks 1..=3) where `old` required `once` or `once_passkey`.
-    if (1..=2).contains(&old_default) && (2..=3).contains(&new_default) && new_default > old_default
-    {
-        return true;
-    }
-    let looser_branch_added = (1..=2).contains(&old_default)
-        && new_cond.iter().any(|(new_rank, new_json)| {
-            (2..=3).contains(new_rank)
-                && *new_rank > old_default
-                && !old_cond
-                    .iter()
-                    .any(|(old_rank, old_json)| *old_json == *new_json && *old_rank >= *new_rank)
-        });
-    if looser_branch_added {
-        return true;
-    }
-    old_cond.iter().any(|(old_rank, old_json)| {
-        if !(1..=2).contains(old_rank) || *old_rank >= old_default || old_default > 3 {
-            return false;
-        }
-        if new_default <= *old_rank && new_cond.iter().all(|(r, _)| *r <= *old_rank) {
-            return false;
-        }
-        for (new_rank, new_json) in &new_cond {
-            if *new_json == *old_json && *new_rank <= *old_rank {
-                return false;
-            }
-            if *new_rank > *old_rank {
-                return true;
+    // Every rule that can win, winner first, ending with the unconditional one or the fallback.
+    let order = |side: &Side<'_>, unknown| {
+        let mut covering: Vec<_> = side.index.covering(capability).collect();
+        covering.sort_by_key(|i| precedence(&side.index.rules[*i]));
+        let mut order = Vec::new();
+        for i in covering {
+            let rule = &side.index.rules[i];
+            match side.compiled[i].when {
+                When::Never => {}
+                When::Always => {
+                    order.push((rule_mode_rank(rule), None));
+                    return order;
+                }
+                _ => order.push((rule_mode_rank(rule), Some(rule.constraints_json.clone()))),
             }
         }
-        new_default > *old_rank && new_default <= 3
+        order.push((fallback_mode_rank(unknown), None));
+        order
+    };
+    let (old, new) = (order(old, old_unknown), order(new, new_unknown));
+    // A strict rule is relaxed if a weaker one now comes before whatever still guards its calls,
+    // unless that weaker one already came before it.
+    old.iter().enumerate().any(|(at, (rank, when))| {
+        let ahead = &old[..at];
+        if !(1..=2).contains(rank) || ahead.iter().any(|(_, other)| other == when) {
+            return false;
+        }
+        let guard = new
+            .iter()
+            .position(|(r, w)| r <= rank && (w.is_none() || w == when))
+            .unwrap_or(new.len());
+        new[..guard]
+            .iter()
+            .any(|(r, w)| r > rank && !ahead.iter().any(|(was, other)| was >= r && other == w))
     })
 }
 
@@ -727,17 +699,8 @@ fn ask_mode_tightened_on_capability(
     new_unknown: UnknownToolAction,
     capability: &str,
 ) -> bool {
-    if !has_strict_ask_mode(old, new, capability)
-        || ask_mode_relaxed_on_capability(old, old_unknown, new, new_unknown, capability)
-    {
-        return false;
-    }
-    let (old_default, _) = mode_profile(old, old_unknown, capability);
-    let (new_default, new_cond) = mode_profile(new, new_unknown, capability);
-    (1..=3).contains(&old_default)
-        && (1..=3).contains(&new_default)
-        && new_default < old_default
-        && new_cond.iter().all(|(rank, _)| *rank <= new_default)
+    !ask_mode_relaxed_on_capability(old, old_unknown, new, new_unknown, capability)
+        && ask_mode_relaxed_on_capability(new, new_unknown, old, old_unknown, capability)
 }
 
 /// Compares what two policies do on a Service offering `tools`.

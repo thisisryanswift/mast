@@ -906,4 +906,120 @@ fn relaxing_approval_mode_loosens_policy_while_tightening_does_not() {
         )
         .loosens
     );
+
+    let compare_single = |tool: &str, before: &[PolicyRule], after: &[PolicyRule]| {
+        compare_policies(
+            ServiceKind::McpRemote,
+            Some(PolicyView {
+                unknown: UnknownToolAction::Deny,
+                rules: before,
+            }),
+            PolicyView {
+                unknown: UnknownToolAction::Deny,
+                rules: after,
+            },
+            [tool],
+            Limits::default(),
+        )
+        .unwrap()
+    };
+
+    // Case A (default-deny in-place relaxation): fallback `Deny`, conditional `export`
+    // `ask`/`once_passkey` (`zone=prod`) relaxed to `ask`/`any` with the same condition ->
+    // `loosens == true`, tool `Change::Looser` (and reverse direction is `Tighter`, not looser).
+    let export_prod_passkey = when(
+        r#"{"arg_equals":{"zone":"prod"}}"#,
+        PolicyRule {
+            id: "export-prod-pk".into(),
+            approval_mode: OncePasskey,
+            priority: 100,
+            ..rule("export", PolicyEffect::Ask)
+        },
+    );
+    let export_prod_any = when(
+        r#"{"arg_equals":{"zone":"prod"}}"#,
+        PolicyRule {
+            id: "export-prod-any".into(),
+            approval_mode: Any,
+            priority: 100,
+            ..rule("export", PolicyEffect::Ask)
+        },
+    );
+    let case_a = compare_single(
+        "export",
+        std::slice::from_ref(&export_prod_passkey),
+        std::slice::from_ref(&export_prod_any),
+    );
+    assert!(case_a.loosens);
+    assert_eq!(case_a.tools[0].change, Change::Looser);
+
+    let case_a_reverse = compare_single(
+        "export",
+        std::slice::from_ref(&export_prod_any),
+        std::slice::from_ref(&export_prod_passkey),
+    );
+    assert!(!case_a_reverse.loosens);
+    assert_eq!(case_a_reverse.tools[0].change, Change::Tighter);
+
+    // Case B (default-deny + higher-priority conditional shadow): fallback `Deny`, `export`
+    // `ask`/`once_passkey` (priority 100, `zone=prod`) + added `export` `ask`/`any`
+    // (priority 10, `zone=prod`) -> `loosens == true`, tool `Change::Looser`.
+    let case_b_after = [
+        export_prod_passkey.clone(),
+        when(
+            r#"{"arg_equals":{"zone":"prod"}}"#,
+            PolicyRule {
+                id: "export-prod-shadow".into(),
+                approval_mode: Any,
+                priority: 10,
+                ..rule("export", PolicyEffect::Ask)
+            },
+        ),
+    ];
+    let case_b = compare_single(
+        "export",
+        std::slice::from_ref(&export_prod_passkey),
+        &case_b_after,
+    );
+    assert!(case_b.loosens);
+    assert_eq!(case_b.tools[0].change, Change::Looser);
+
+    // Case B2 (default-any + higher-priority conditional shadow): `get_a` `ask`/`any` (priority 100)
+    // + `get_a` `ask`/`once_passkey` (priority 10, `zone=prod`) + added `get_a` `ask`/`any`
+    // (priority 5, `zone=prod`) -> `loosens == true`, tool `Change::Looser`.
+    let case_b2_after = [
+        mixed_before[0].clone(),
+        mixed_before[1].clone(),
+        when(
+            r#"{"arg_equals":{"zone":"prod"}}"#,
+            PolicyRule {
+                id: "prod-shadow-5".into(),
+                approval_mode: Any,
+                priority: 5,
+                ..rule("get_a", PolicyEffect::Ask)
+            },
+        ),
+    ];
+    let case_b2 = compare_single("get_a", &mixed_before, &case_b2_after);
+    assert!(case_b2.loosens);
+    assert_eq!(case_b2.tools[0].change, Change::Looser);
+
+    // Case C (identical mixed policy must NOT false-alarm): `allow` (`zone=staging`) +
+    // `once_passkey` (`zone=prod`) + unconditional `any` compared to itself ->
+    // `loosens == false`, tool `Change::Same`.
+    let case_c_policy = [
+        when(
+            r#"{"arg_equals":{"zone":"staging"}}"#,
+            PolicyRule {
+                id: "staging-allow".into(),
+                priority: 5,
+                ..rule("get_a", PolicyEffect::Allow)
+            },
+        ),
+        mixed_before[1].clone(),
+        mixed_before[0].clone(),
+    ];
+    let case_c = compare_single("get_a", &case_c_policy, &case_c_policy);
+    assert!(!case_c.loosens);
+    assert_eq!(case_c.tools[0].change, Change::Same);
 }

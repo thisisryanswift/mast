@@ -98,6 +98,7 @@ pub async fn list(
         .then(|| summaries.last().map(|s| s.request.id.clone()))
         .flatten();
     let mut grant_cache = HashMap::new();
+    let mut mode_open_budget = MAX_LISTED_SEALED_BYTES;
     let mut approvals = Vec::with_capacity(summaries.len());
     for summary in summaries {
         let sealed = summary.sealed_bytes;
@@ -128,8 +129,16 @@ pub async fn list(
                 }
             }
         }
-        let effective_mode =
-            resolve_pending_approval_mode(&state, &mut grant_cache, &request, &call, now).await?;
+        let effective_mode = resolve_pending_approval_mode(
+            &state,
+            &mut grant_cache,
+            &mut mode_open_budget,
+            &request,
+            sealed,
+            &call,
+            now,
+        )
+        .await?;
         approvals.push(approval_dto(
             &state,
             &request,
@@ -281,7 +290,9 @@ pub async fn stream(
 async fn resolve_pending_approval_mode(
     state: &AppState,
     cache: &mut HashMap<GrantId, (Option<Grant>, Vec<PolicyRule>)>,
+    mode_open_budget: &mut i64,
     request: &ApprovalRequest,
+    sealed_bytes: Option<i64>,
     call: &CallView,
     now_ms: i64,
 ) -> ApiResult<Option<ApprovalMode>> {
@@ -300,11 +311,48 @@ async fn resolve_pending_approval_mode(
             entry.insert((grant, rules))
         }
     };
-    let exact = match call {
-        CallView::Exact(exact_call) => {
+    let mut internal_opened = None;
+    if matches!(call, CallView::Omitted { stored: true })
+        && grant.as_ref().is_some_and(|g| {
+            rules.iter().any(|rule| {
+                rule.grant_id == g.id
+                    && rule.effect == PolicyEffect::Ask
+                    && rule.constraints_json.trim() != "{}"
+                    && rule.approval_mode > request.approval_mode
+                    && (mast_policy::capability_matches(&rule.capability, &request.capability)
+                        || (request.capability.starts_with("resource:")
+                            && (rule.capability.starts_with("resource:")
+                                || !rule.capability.contains(':'))))
+            })
+        })
+    {
+        let cost = sealed_bytes.unwrap_or_else(|| {
+            request.full_args_enc.as_ref().map_or(0, |b| {
+                i64::try_from(b.expose_secret().len()).unwrap_or(i64::MAX)
+            })
+        });
+        *mode_open_budget -= cost;
+        if *mode_open_budget >= 0 {
+            let opened = if request.full_args_enc.is_some() {
+                CallView::open(state, request)
+            } else if let Some(full) = state.store.get_approval_request(&request.id).await?
+                && full.status == ApprovalStatus::Pending
+                && full.expires_at > now_ms
+            {
+                CallView::open(state, &full)
+            } else {
+                CallView::Omitted { stored: false }
+            };
+            if let CallView::Exact(exact_call) = opened {
+                internal_opened = Some(exact_call);
+            }
+        }
+    }
+    let exact = match (call, &internal_opened) {
+        (CallView::Exact(exact_call), _) | (_, Some(exact_call)) => {
             Some((exact_call.capability.as_str(), exact_call.args.value()))
         }
-        CallView::Omitted { .. } | CallView::IntegrityError => None,
+        (CallView::Omitted { .. } | CallView::IntegrityError, None) => None,
     };
     Ok(Some(effective_pending_approval_mode(
         request.approval_mode,
@@ -324,8 +372,17 @@ pub async fn get(
     let (approval, display) = owned_approval(&state, &auth, &id).await?;
     let call = CallView::open(&state, &approval);
     let mut grant_cache = HashMap::new();
-    let effective_mode =
-        resolve_pending_approval_mode(&state, &mut grant_cache, &approval, &call, now_ms()).await?;
+    let mut mode_open_budget = MAX_LISTED_SEALED_BYTES;
+    let effective_mode = resolve_pending_approval_mode(
+        &state,
+        &mut grant_cache,
+        &mut mode_open_budget,
+        &approval,
+        None,
+        &call,
+        now_ms(),
+    )
+    .await?;
     let dto = approval_dto(&state, &approval, &display, call, effective_mode)?;
     Ok(private(json!({ "approval": dto })))
 }

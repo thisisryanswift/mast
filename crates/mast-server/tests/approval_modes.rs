@@ -473,7 +473,7 @@ async fn mock_mcp_upstream() -> (String, Arc<Mutex<Vec<ObservedUpstreamCall>>>) 
                             "id": id,
                             "result": {
                                 "protocolVersion": "2025-03-26",
-                                "capabilities": { "tools": {} },
+                                "capabilities": { "tools": {}, "resources": {} },
                                 "serverInfo": { "name": "mock-mcp", "version": "1.0" }
                             }
                         }),
@@ -501,6 +501,20 @@ async fn mock_mcp_upstream() -> (String, Arc<Mutex<Vec<ObservedUpstreamCall>>>) 
                                 "isError": false
                             }
                         }),
+                        "resources/read" => {
+                            let uri = body["params"]["uri"].as_str().unwrap_or_default();
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "contents": [{
+                                        "uri": uri,
+                                        "mimeType": "text/plain",
+                                        "text": "resource-ok"
+                                    }]
+                                }
+                            })
+                        }
                         _ => json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -1865,6 +1879,26 @@ async fn mixed_constraint_grant_blocks_lease_and_promote_and_requires_passkey_fo
     let staging_id = id_of(&pending_staging);
     assert_eq!(pending_staging["approval_mode"], "once");
 
+    // Both `GET /approvals/:id` and `GET /approvals?view=summary` MUST report `"once"` for
+    // `zone = "staging"` while `view=summary` still omits raw arguments over the wire (Astra M1).
+    let staging_detail = h
+        .get(&format!("/approvals/{staging_id}"))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(staging_detail["approval"]["approval_mode"], "once");
+    let staging_summary = h
+        .get("/approvals?status=pending&view=summary")
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(staging_summary["approvals"][0]["id"], staging_id);
+    assert_eq!(staging_summary["approvals"][0]["approval_mode"], "once");
+    assert_eq!(staging_summary["approvals"][0]["call_args"], Value::Null);
+    assert_eq!(
+        staging_summary["approvals"][0]["call_args_canonical_json"],
+        Value::Null
+    );
+    assert_eq!(staging_summary["approvals"][0]["full_args_available"], true);
+
     for forbidden in [
         json!({ "decision": "approve_lease", "lease_ttl_seconds": 900 }),
         json!({ "decision": "promote_allow" }),
@@ -1912,6 +1946,26 @@ async fn mixed_constraint_grant_blocks_lease_and_promote_and_requires_passkey_fo
     let pending_prod = h.wait_for_pending("dns").await;
     let prod_id = id_of(&pending_prod);
     assert_eq!(pending_prod["approval_mode"], "once_passkey");
+
+    let prod_detail = h
+        .get(&format!("/approvals/{prod_id}"))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(prod_detail["approval"]["approval_mode"], "once_passkey");
+    let prod_summary = h
+        .get("/approvals?status=pending&view=summary")
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(prod_summary["approvals"][0]["id"], prod_id);
+    assert_eq!(
+        prod_summary["approvals"][0]["approval_mode"],
+        "once_passkey"
+    );
+    assert_eq!(prod_summary["approvals"][0]["call_args"], Value::Null);
+    assert_eq!(
+        prod_summary["approvals"][0]["call_args_canonical_json"],
+        Value::Null
+    );
 
     for forbidden in [
         json!({ "decision": "approve_once" }),
@@ -2331,5 +2385,141 @@ async fn late_passkey_approval_survives_request_expiry_sweep_and_never_executes_
     assert_eq!(
         tool_calls_after_2, 1,
         "missing proof must never reach upstream headerless"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. `resources/read` `once_passkey` proof binds `{"uri":"<uri>"}` canonical
+//     arguments and rejects `"{}"` offline (`docs/api-contract.md` §16)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn resources_read_once_passkey_signs_uri_object_and_rejects_empty_object_offline() {
+    let mut h = Harness::start().await;
+    let (_, vault_id) = h.setup_admin().await;
+    let port = h.base.rsplit(':').next().unwrap();
+    let localhost_origin = format!("http://localhost:{port}");
+
+    let mut passkey = SoftEs256Passkey::new("localhost", &localhost_origin, b"res-pk-01");
+    let pk_dto = register_passkey(&mut h, "Resource Key", &passkey).await;
+    let exported_pem = pk_dto["public_key_pem"].as_str().unwrap().to_owned();
+    let exported_cred_id = pk_dto["credential_id"].as_str().unwrap().to_owned();
+
+    let (mcp_base, upstream_calls) = mock_mcp_upstream().await;
+    let svc = h
+        .create_service(
+            &vault_id,
+            json!({
+                "slug": "ledger",
+                "display_name": "Ledger MCP",
+                "service_kind": "mcp_remote",
+                "upstream_url": format!("{mcp_base}/mcp"),
+                "auth_mode": "none",
+                "proxy_config": { "allow_loopback": true },
+            }),
+        )
+        .await;
+    let service_id = id_of(&svc);
+    let (agent_id, token) = h.agent_with_token("res-bot").await;
+
+    let resource_uri = "https://treasury.example.com/ledgers/2027-q1";
+    let resource_capability = format!("resource:{resource_uri}");
+    h.grant(
+        &agent_id,
+        &service_id,
+        json!([{
+            "capability": resource_capability,
+            "effect": "ask",
+            "approval_mode": "once_passkey"
+        }]),
+    )
+    .await;
+
+    let path = "/mcp/personal/ledger";
+    let sess = h.mcp_session(path, &token).await;
+    let held = spawn(h.mcp_request(
+        path,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 81,
+            "method": "resources/read",
+            "params": { "uri": resource_uri }
+        }),
+        Some(&sess),
+    ));
+
+    let pending = h.wait_for_pending("ledger").await;
+    let approval_id = id_of(&pending);
+    assert_eq!(pending["approval_mode"], "once_passkey");
+    assert_eq!(pending["capability"], resource_capability);
+    assert_eq!(pending["call_args"], json!({ "uri": resource_uri }));
+
+    let start = h
+        .post(
+            &format!("/approvals/{approval_id}/passkey-approve/start"),
+            json!({}),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    h.post(
+        &format!("/approvals/{approval_id}/passkey-approve/finish"),
+        json!({
+            "challenge_id": start["challenge_id"].as_str().unwrap(),
+            "credential": passkey.assert_with_options(
+                start["publicKey"]["challenge"].as_str().unwrap(),
+                true,
+                None,
+                false,
+            ),
+        }),
+    )
+    .await
+    .expect_status(StatusCode::OK);
+
+    let reply = held.await.unwrap();
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body["result"]["contents"][0]["text"], "resource-ok");
+
+    let observed = upstream_calls.lock().unwrap().clone();
+    let res_calls: Vec<_> = observed
+        .iter()
+        .filter(|c| c.method == "resources/read")
+        .collect();
+    assert_eq!(res_calls.len(), 1);
+    let proof_header = res_calls[0]
+        .proof_header
+        .as_ref()
+        .expect("resources/read must carry X-MAST-Approval-Proof");
+
+    // Verifying with empty `{}` MUST fail `call_hash` verification, whereas `{"uri": resource_uri}`
+    // MUST verify cleanly offline!
+    let mut verifier_empty =
+        OfflineProofVerifier::new(&mcp_base, "localhost", &[&localhost_origin]);
+    verifier_empty.add_spki_pem_key(&exported_cred_id, &exported_pem);
+    assert_eq!(
+        verifier_empty.verify(
+            proof_header,
+            &agent_id,
+            &service_id,
+            &resource_capability,
+            &json!({}),
+            now_ms(),
+        ),
+        Err("call_hash mismatch")
+    );
+
+    let mut verifier_uri = OfflineProofVerifier::new(&mcp_base, "localhost", &[&localhost_origin]);
+    verifier_uri.add_spki_pem_key(&exported_cred_id, &exported_pem);
+    assert_eq!(
+        verifier_uri.verify(
+            proof_header,
+            &agent_id,
+            &service_id,
+            &resource_capability,
+            &json!({ "uri": resource_uri }),
+            now_ms(),
+        ),
+        Ok(())
     );
 }

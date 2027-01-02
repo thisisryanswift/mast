@@ -916,4 +916,53 @@ async fn late_approval_proof_survives_request_expiry_until_lease_expires_and_mis
         .unwrap()
         .len();
     assert_eq!(events_after, events_before);
+
+    // Part C: Corrupt `approval_mode` value in SQLite fails closed with `MastError::Storage`
+    // rather than falling back to `ApprovalMode::Any`.
+    let p3 = pending().await;
+    let mut d3 = approve(&p3.request, &p3.user.id, T0 + 1);
+    if let ApprovalOutcome::Approved { lease, .. } = &mut d3.outcome {
+        lease.expires_at = FAR_FUTURE;
+    }
+    p3.store.decide_approval_request(d3).await.unwrap().unwrap();
+    let svc3 = p3
+        .store
+        .get_service_by_id(&p3.grant.service_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let leases3 = p3
+        .store
+        .list_active_leases(&p3.grant.id, &p3.request.capability, T0)
+        .await
+        .unwrap();
+    let refs3 = [lease_ref(&leases3[0])];
+    let token3 = new_token(&p3.store, &p3.grant.agent_id, None).await;
+    let mut conn3 = SqliteConnection::connect(&p3.url).await.unwrap();
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(&mut conn3)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE approval_requests SET approval_mode = 'corrupt_mode' WHERE id = ?")
+        .bind(p3.request.id.as_str())
+        .execute(&mut conn3)
+        .await
+        .unwrap();
+    let corrupt_claim = p3
+        .store
+        .claim_lease_with_audit(
+            LeaseClaim {
+                leases: &refs3,
+                token_id: &token3,
+                grant: &p3.grant,
+                service: &svc3,
+                rules: &[],
+                capability: &p3.request.capability,
+                call_hash: &[1; 64],
+                now_ms: T0 + 5,
+            },
+            &|_| audit_event("must_not_commit"),
+        )
+        .await;
+    assert!(matches!(corrupt_claim, Err(MastError::Storage(_))));
 }

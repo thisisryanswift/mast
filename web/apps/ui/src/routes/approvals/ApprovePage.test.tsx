@@ -8,6 +8,7 @@ import { approval, approvalList, stubApi } from "@/test/utils";
 import type { ApprovalRequestDto, DecideRequest } from "@/lib/types";
 import { ApprovalsPage } from "./ApprovalsPage";
 import { ApprovePage } from "./ApprovePage";
+import { reconcile } from "./exactArgs";
 
 function renderPage(path: string, api: ReturnType<typeof stubApi>) {
   return render(
@@ -410,5 +411,128 @@ describe("Single-focus Inbox (Option B)", () => {
     // Standalone page should not wrap its own heading in another link.
     expect(screen.queryByRole("link", { name: "gmail_create_draft" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Approvals" })).toHaveAttribute("href", "/approvals");
+  });
+
+  it("reconciles mixed-constraint summary and detail approval_mode cleanly for staging vs prod while keeping mid-flight tightening fail-closed", async () => {
+    // 1. Unit-level `reconcile` checks:
+    const stagingSummary = approval({
+      id: "stg-1",
+      capability: "delete_record",
+      approval_mode: "once_passkey",
+      call_args: null,
+      call_args_canonical_json: null,
+      full_args_available: true,
+    });
+    const stagingDetail = approval({
+      id: "stg-1",
+      capability: "delete_record",
+      approval_mode: "once",
+      call_args: { zone: "staging" },
+      call_args_canonical_json: '{"zone":"staging"}',
+      full_args_available: true,
+    });
+    // Initial basis and unchanged re-poll with omitted args defer to exact detail's `once`:
+    expect(reconcile(stagingSummary, { approval: stagingDetail, basis: stagingSummary })?.approval_mode).toBe("once");
+    expect(
+      reconcile({ ...stagingSummary }, { approval: stagingDetail, basis: stagingSummary })?.approval_mode,
+    ).toBe("once");
+    // For `zone=prod`, `once_passkey` stays enforced:
+    const prodDetail = approval({
+      id: "stg-1",
+      capability: "delete_record",
+      approval_mode: "once_passkey",
+      call_args: { zone: "prod" },
+      call_args_canonical_json: '{"zone":"prod"}',
+      full_args_available: true,
+    });
+    expect(reconcile(stagingSummary, { approval: prodDetail, basis: stagingSummary })?.approval_mode).toBe(
+      "once_passkey",
+    );
+    // If a newer summary poll observes a tightened mode relative to `loaded.basis`, fail closed:
+    const basisOnce = { ...stagingSummary, approval_mode: "once" as const };
+    const tightenedPoll = { ...stagingSummary, approval_mode: "once_passkey" as const };
+    expect(reconcile(tightenedPoll, { approval: stagingDetail, basis: basisOnce })?.approval_mode).toBe(
+      "once_passkey",
+    );
+
+    // 2. End-to-end Inbox test: staging (`once` detail after provisional `once_passkey` summary)
+    //    offers ordinary Approve Once without a Passkey, then advances to prod (`once_passkey`).
+    let pending: ApprovalRequestDto[] = [
+      stagingSummary,
+      approval({
+        id: "prd-1",
+        capability: "delete_record",
+        approval_mode: "once_passkey",
+        call_args: null,
+        call_args_canonical_json: null,
+        full_args_available: true,
+      }),
+    ];
+    const api = stubApi({
+      listVaults: async () => ({ vaults: [] }),
+      listApprovals: async () => approvalList(pending.map((item) => ({ ...item }))),
+      approvalsStreamUrl: () => "/stream",
+      passkeyApproveStart: async () => {
+        throw new Error("passkeyApproveStart must not be called for staging once");
+      },
+      getApproval: async (id: string) => ({
+        approval:
+          id === "stg-1"
+            ? stagingDetail
+            : approval({
+                id: "prd-1",
+                capability: "delete_record",
+                approval_mode: "once_passkey",
+                call_args: { zone: "prod" },
+                call_args_canonical_json: '{"zone":"prod"}',
+                full_args_available: true,
+              }),
+      }),
+      decideApproval: async (id: string, body: DecideRequest) => {
+        pending = pending.filter((x) => x.id !== id);
+        return {
+          approval: approval({
+            id,
+            capability: "delete_record",
+            approval_mode: "once",
+            status: body.decision === "deny" ? "denied" : "approved",
+            decision_scope: "once",
+          }),
+          lease_id: "01STAGINGONCE",
+        };
+      },
+    });
+
+    render(
+      <ApiProvider client={api}>
+        <MemoryRouter initialEntries={["/approvals"]}>
+          <ApprovalsProvider>
+            <ApprovalsPage />
+          </ApprovalsProvider>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+
+    // Staging loads exact arguments and reconciles to `once` -> ordinary Approve Once is enabled!
+    expect(await screen.findByText("staging")).toBeInTheDocument();
+    expect(screen.getByText("Once only")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /approve with passkey/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /lease/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /promote/i })).not.toBeInTheDocument();
+
+    // Even after a background summary Refresh returning `{ ...stagingSummary }` (`once_passkey` omitted),
+    // ordinary Approve Once remains active and approves staging without any Passkey!
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    const approveOnceBtn = await screen.findByRole("button", { name: /^approve once$/i });
+    expect(approveOnceBtn).toBeEnabled();
+    await userEvent.click(approveOnceBtn);
+    expect(api.decideApproval).toHaveBeenCalledWith("stg-1", { decision: "approve_once" });
+    expect(api.passkeyApproveStart).not.toHaveBeenCalled();
+
+    // Inbox advances to `prd-1` (`zone: "prod"`), where `once_passkey` remains enforced.
+    expect(await screen.findByText("prod")).toBeInTheDocument();
+    expect(screen.getByText("Passkey proof required")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^approve with passkey$/i })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /^approve once$/i })).not.toBeInTheDocument();
   });
 });

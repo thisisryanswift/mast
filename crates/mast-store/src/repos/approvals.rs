@@ -252,7 +252,11 @@ async fn take_lease(
     .map_err(map_sqlx)?;
     let (proof_required, approval_proof_enc) = match proof_meta {
         Some((mode_raw, req_flag, proof_bytes)) => {
-            let mode = ApprovalMode::parse(&mode_raw).unwrap_or(ApprovalMode::Any);
+            let mode = ApprovalMode::parse(&mode_raw).ok_or_else(|| {
+                MastError::Storage(format!(
+                    "invalid approval_mode `{mode_raw}` in approval_requests"
+                ))
+            })?;
             (mode.requires_passkey_proof() || req_flag != 0, proof_bytes)
         }
         None => (false, None),

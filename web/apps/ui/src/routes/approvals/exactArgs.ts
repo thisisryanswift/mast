@@ -93,10 +93,17 @@ export function reconcile(listed: ApprovalRequestDto, loaded: Loaded): ApprovalR
   // At about the same time, either may be the newer one: then a lock counts, whoever saw it.
   const { vault_locked, vault_lock_policy } =
     loaded.basis === listed && older.vault_locked && !newer.vault_locked ? older : newer;
+  const listedOmittedDetailExact =
+    readArgs(listed).status === "omitted" && readArgs(detail).status === "exact";
+  const approval_mode =
+    listedOmittedDetailExact &&
+    (loaded.basis === listed || (listed.approval_mode ?? "any") === (loaded.basis.approval_mode ?? "any"))
+      ? (detail.approval_mode ?? "any")
+      : stricterMode(newer.approval_mode, older.approval_mode);
   const merged = {
     ...newer,
     ...state,
-    approval_mode: stricterMode(newer.approval_mode, older.approval_mode),
+    approval_mode,
     vault_locked,
     vault_lock_policy,
     expires_at: Math.min(newer.expires_at, older.expires_at),
