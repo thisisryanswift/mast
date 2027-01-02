@@ -1,15 +1,18 @@
-//! Audit log viewer and SHA-512 hash-chain verification.
+//! Audit log viewer, SHA-512 hash-chain verification, and hybrid signed checkpoints.
 
 use std::collections::HashSet;
 
 use axum::Json;
 use axum::extract::{Query, State};
 use mast_core::*;
+use mast_crypto::{AuditVerifyingKeyDocument, encode_signature_base64};
 use mast_store::{AgentRepo, AuditListFilter, AuditRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::audit_verify::{StoreAuditVerification, verify_store_audit_chain};
+use crate::audit_verify::{
+    CheckpointVerificationMode, StoreAuditVerification, verify_store_audit_chain_with_mode,
+};
 use crate::auth::AuthUser;
 use crate::dto::audit_dto;
 use crate::error::{ApiError, ApiResult};
@@ -135,5 +138,68 @@ pub async fn verify(
     State(state): State<AppState>,
     _auth: AuthUser,
 ) -> ApiResult<Json<StoreAuditVerification>> {
-    Ok(Json(verify_store_audit_chain(state.store.as_ref()).await?))
+    let mode = CheckpointVerificationMode::IfPresent {
+        expected_key: Some(state.audit_signing_key.verifying_key()),
+    };
+    Ok(Json(
+        verify_store_audit_chain_with_mode(state.store.as_ref(), mode).await?,
+    ))
+}
+
+pub async fn verifying_key(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+) -> ApiResult<Json<AuditVerifyingKeyDocument>> {
+    Ok(Json(state.audit_signing_key.verifying_key().to_document()))
+}
+
+pub async fn checkpoint(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    if auth.user.role != UserRole::Admin {
+        return Err(ApiError::forbidden("Administrator role required"));
+    }
+    let preflight = verify_store_audit_chain_with_mode(
+        state.store.as_ref(),
+        CheckpointVerificationMode::IfPresent {
+            expected_key: Some(state.audit_signing_key.verifying_key()),
+        },
+    )
+    .await?;
+    if !preflight.report.valid {
+        return Err(ApiError::conflict(
+            "Cannot sign an audit checkpoint while the Audit Log fails verification",
+        ));
+    }
+    let (head_seq, head_hash) = preflight.verified_head.ok_or_else(|| {
+        ApiError::conflict("Cannot sign an audit checkpoint on an empty Audit Log")
+    })?;
+    let signed_at = now_ms();
+    let signature = state
+        .audit_signing_key
+        .sign_live_checkpoint(head_seq, &head_hash, signed_at)?;
+    let live = LiveAuditCheckpoint {
+        seq: head_seq,
+        event_hash: head_hash,
+        signature,
+    };
+    state
+        .store
+        .record_live_audit_checkpoint(Some(&auth.user.id), &live)
+        .await?;
+    Ok(Json(json!({
+        "checkpoint": live_checkpoint_dto(&live),
+    })))
+}
+
+pub fn live_checkpoint_dto(cp: &LiveAuditCheckpoint) -> Value {
+    json!({
+        "seq": cp.seq,
+        "event_hash_hex": hex::encode(&cp.event_hash),
+        "kind": AuditCheckpointKind::Live.as_str(),
+        "archive_sha256_hex": Value::Null,
+        "suite_id": cp.signature.suite_id.as_str(),
+        "key_id": cp.signature.key_id,
+        "public_key": cp.signature.public_key,
+        "signature": encode_signature_base64(&cp.signature.signature),
+        "signed_at": cp.signature.signed_at,
+    })
 }

@@ -235,6 +235,12 @@ export class MastAdminClient {
   verifyAudit() {
     return this.#post<T.AuditVerifyResponse>("/audit/verify");
   }
+  auditVerifyingKey() {
+    return this.#get<T.AuditVerifyingKeyResponse>("/audit/verifying-key");
+  }
+  createAuditCheckpoint() {
+    return this.#post<T.AuditCheckpointResponse>("/audit/checkpoint");
+  }
 
   // Users, Invites & directory (§10)
   listUsers() {

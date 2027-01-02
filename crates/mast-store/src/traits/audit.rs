@@ -25,10 +25,14 @@ pub enum AuditCutoff {
     BeforeTime(i64),
 }
 
-/// The latest checkpoint and all live rows in a single read transaction.
+/// All archive checkpoints, signed live checkpoints, and all live rows in a single read transaction.
 #[async_trait]
 pub trait AuditSnapshot: Send {
-    fn checkpoint(&self) -> Option<&AuditCheckpoint>;
+    fn archive_checkpoints(&self) -> &[AuditCheckpoint];
+    fn checkpoint(&self) -> Option<&AuditCheckpoint> {
+        self.archive_checkpoints().last()
+    }
+    fn live_checkpoints(&self) -> &[LiveAuditCheckpoint];
     /// Ascending from the first stored row, including any overlap with the checkpoint.
     async fn next_page(&mut self, limit: u32) -> MastResult<Vec<AuditEvent>>;
 }
@@ -45,7 +49,14 @@ pub trait AuditRepo: Send + Sync {
     /// write has to append the event in its own transaction.
     async fn append_audit_event(&self, event: NewAuditEvent) -> MastResult<AuditEvent>;
     async fn list_audit_events(&self, filter: &AuditListFilter) -> MastResult<Vec<AuditEvent>>;
+    async fn latest_audit_event(&self) -> MastResult<Option<AuditEvent>>;
     async fn latest_audit_checkpoint(&self) -> MastResult<Option<AuditCheckpoint>>;
+    async fn latest_live_audit_checkpoint(&self) -> MastResult<Option<LiveAuditCheckpoint>>;
+    async fn record_live_audit_checkpoint(
+        &self,
+        actor: Option<&UserId>,
+        checkpoint: &LiveAuditCheckpoint,
+    ) -> MastResult<()>;
     async fn min_audit_seq(&self) -> MastResult<Option<i64>>;
     async fn list_audit_events_after_seq(
         &self,
@@ -63,7 +74,7 @@ pub trait AuditRepo: Send + Sync {
     async fn list_all_audit_events_ordered(&self) -> MastResult<Vec<AuditEvent>>;
 }
 
-/// Corrupt stored Audit Events without recomputing their hashes. Test builds only.
+/// Corrupt stored Audit Events or checkpoints to test fail-closed verification. Test builds only.
 #[cfg(feature = "test-support")]
 #[async_trait]
 pub trait AuditTestSupport: Send + Sync {
@@ -71,4 +82,14 @@ pub trait AuditTestSupport: Send + Sync {
     async fn truncate_audit_after(&self, seq: i64) -> MastResult<()>;
     async fn alter_audit_reason(&self, seq: i64) -> MastResult<()>;
     async fn move_audit_event(&self, from: i64, to: i64) -> MastResult<()>;
+    async fn tamper_live_checkpoint_signature(&self, seq: i64, byte_index: usize)
+    -> MastResult<()>;
+    async fn strip_checkpoint_signatures(&self) -> MastResult<()>;
+    async fn strip_archive_checkpoint_signature_at(&self, seq: i64) -> MastResult<()>;
+    async fn overwrite_live_checkpoint(&self, checkpoint: &LiveAuditCheckpoint) -> MastResult<()>;
+    async fn forge_rewritten_audit_chain(
+        &self,
+        events: &[NewAuditEvent],
+        clear_checkpoints: bool,
+    ) -> MastResult<()>;
 }

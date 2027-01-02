@@ -581,6 +581,10 @@ pub enum AuditRecord<'a> {
         checkpoint_hash_hex: &'a str,
         archive_sha256_hex: &'a str,
     },
+    AuditCheckpointSigned {
+        actor: &'a UserId,
+        checkpoint: &'a LiveAuditCheckpoint,
+    },
     // Users, sessions and login
     SetupCompleted {
         admin: &'a User,
@@ -1122,6 +1126,18 @@ impl AuditRecord<'_> {
                     "archived_count": archived_count,
                     "checkpoint_hash_hex": checkpoint_hash_hex,
                     "archive_sha256_hex": archive_sha256_hex,
+                }),
+            },
+            Self::AuditCheckpointSigned { actor, checkpoint } => Row {
+                event_type: "audit.checkpoint_signed",
+                decision: Info,
+                reason: "live Audit Log checkpoint signed",
+                scope: Scope::user(actor),
+                meta: json!({
+                    "seq": checkpoint.seq,
+                    "event_hash_hex": hex(&checkpoint.event_hash),
+                    "suite_id": checkpoint.signature.suite_id.as_str(),
+                    "key_id": checkpoint.signature.key_id,
                 }),
             },
             Self::SetupCompleted { admin, vault } => Row {

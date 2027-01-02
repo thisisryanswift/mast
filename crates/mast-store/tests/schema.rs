@@ -6,7 +6,7 @@ use mast_store::*;
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
-const TABLES: [&str; 18] = [
+const TABLES: [&str; 19] = [
     "users",
     "user_passkeys",
     "user_sessions",
@@ -24,6 +24,7 @@ const TABLES: [&str; 18] = [
     "notification_channels",
     "audit_events",
     "audit_checkpoints",
+    "audit_live_checkpoints",
     "approval_action_tokens",
 ];
 
@@ -263,4 +264,65 @@ async fn the_full_args_migration_ends_what_can_no_longer_be_reviewed_and_keeps_h
             .await
             .unwrap();
     assert_eq!(leases, [("ttl".to_owned(),)]);
+}
+
+#[tokio::test]
+async fn migration_0011_preserves_unsigned_pre_v11_archive_checkpoints_and_creates_strict_live_table()
+ {
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    for sql in [
+        include_str!("../migrations/0001_initial.sql"),
+        include_str!("../migrations/0002_slices_3_and_4.sql"),
+        include_str!("../migrations/0003_shared_vaults_and_parity.sql"),
+        include_str!("../migrations/0004_approval_action_tokens.sql"),
+        include_str!("../migrations/0005_user_mfa.sql"),
+        include_str!("../migrations/0006_inbound_oauth_cimd.sql"),
+        include_str!("../migrations/0007_approval_full_args.sql"),
+        include_str!("../migrations/0008_audit_scale.sql"),
+        include_str!("../migrations/0009_token_attribution.sql"),
+        include_str!("../migrations/0010_approval_modes.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&mut conn).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO audit_checkpoints (seq, event_hash, archived_count, archive_sha256, archived_at)
+         VALUES (10, zeroblob(64), 10, zeroblob(32), 1700000000000)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/0011_signed_audit_checkpoints.sql"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let strict: Option<i64> = sqlx::query_scalar(
+        "SELECT strict FROM pragma_table_list WHERE name = 'audit_live_checkpoints'",
+    )
+    .fetch_optional(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(strict, Some(1));
+
+    let row = sqlx::query(
+        "SELECT seq, suite_id, key_id, public_key, signature, signed_at
+         FROM audit_checkpoints WHERE seq = 10",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(sqlx::Row::get::<i64, _>(&row, "seq"), 10);
+    assert_eq!(sqlx::Row::get::<Option<String>, _>(&row, "suite_id"), None);
+    assert_eq!(sqlx::Row::get::<Option<String>, _>(&row, "key_id"), None);
+    assert_eq!(
+        sqlx::Row::get::<Option<String>, _>(&row, "public_key"),
+        None
+    );
+    assert_eq!(
+        sqlx::Row::get::<Option<Vec<u8>>, _>(&row, "signature"),
+        None
+    );
+    assert_eq!(sqlx::Row::get::<Option<i64>, _>(&row, "signed_at"), None);
 }

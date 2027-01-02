@@ -62,7 +62,7 @@ flowchart LR
 - **Vault locking.** `auto_unlock` Vaults unlock at boot for unattended Agents; `ram_locked` Vaults stay locked until unlocked manually, and **Panic Lock** immediately zeroizes their keys in memory.
 - **Post-quantum encryption.** `XChaCha20-Poly1305` envelopes with 256-bit keys, hybrid `ML-KEM-768 + X25519` for Recovery Kits and sharing, and `X25519MLKEM768` offered on outbound TLS.
 - **Multiple Users.** Invites, Passkeys, TOTP, optional OIDC SSO, and Shared Vaults that each member unlocks with their own password ([ADR-0006](docs/adr/0006-shared-team-vaults.md)).
-- **Tamper-evident Audit Log.** A SHA-512 hash chain you can verify live or export for offline verification.
+- **Tamper-evident Audit Log.** A SHA-512 hash chain with hybrid `Ed25519 + ML-DSA-65` signed checkpoints and archive manifests you can verify live or offline.
 
 > [!IMPORTANT]
 > Approvals cover MCP calls and login checkouts. HTTP proxy and SSH Services do not support them yet: an `ask` rule there is refused with `403`, so use `allow` or `deny`.
@@ -129,7 +129,7 @@ Releases `v1.0.1` and later also carry signed build provenance, which the [GitHu
 gh attestation verify "mast-$VERSION-$TARGET.tar.gz" --repo thisisryanswift/mast
 ```
 
-Starting MAST creates `mast.db` and `mast-host.key` in the current directory. The Linux builds bundle OpenSSL and require glibc (Debian 12, Ubuntu 22.04+, RHEL 9+); on musl systems such as Alpine, use the container.
+Starting MAST creates `mast.db`, `mast-host.key`, and `mast-audit-signing.key` in the current directory. The Linux builds bundle OpenSSL and require glibc (Debian 12, Ubuntu 22.04+, RHEL 9+); on musl systems such as Alpine, use the container.
 
 </details>
 
@@ -168,6 +168,7 @@ Everything lives in the `/data` volume, or next to your database file. Stop MAST
 | --- | --- |
 | `/data/mast.db` | All state, with Credentials encrypted |
 | `/data/mast-host.key` | Unseals `auto_unlock` Vaults at boot |
+| `/data/mast-audit-signing.key` | Hybrid `Ed25519 + ML-DSA-65` private key signing Audit Log checkpoints |
 | `/data/ca/` | Root CA for the `CONNECT` proxy, if you enabled it |
 
 Export a **Recovery Kit** for each Vault and keep it and its secret key offline. A Recovery Kit only restores a Vault Key; you still need `mast.db` for the encrypted data. Anyone with both `mast.db` and `mast-host.key` can unseal `auto_unlock` Vaults, so encrypt your backups and store the host key separately.
@@ -299,6 +300,7 @@ HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP
 | `--public-url` | `MAST_PUBLIC_URL` | `http://<bind>`; the container image sets `http://localhost:8443` |
 | `--db` | `MAST_DB` | `./mast.db` |
 | `--host-key` | `MAST_HOST_KEY` | `./mast-host.key` |
+| `--audit-signing-key` | `MAST_AUDIT_SIGNING_KEY` | `<db dir>/mast-audit-signing.key` |
 | `--jit-hold-secs` | `MAST_JIT_HOLD_SECS` | `60`; lower it if your MCP client times out sooner |
 | `--session-ttl-hours` | `MAST_SESSION_TTL_HOURS` | `168` (1–720) |
 | `--proxy-timeout-secs` | `MAST_PROXY_TIMEOUT_SECS` | `120` (5–3600) |
@@ -330,32 +332,44 @@ HTTP errors look like `{"error": {"code", "message", "details"}}`. A refused MCP
 | `mast bundle list`, `create` | Manage Bundles |
 | `mast apply -f manifest.json` | Create or update Vaults, Services, Agents, Grants, and Bundles from a JSON file |
 | `mast audit list` | List and filter Audit Events from the server (including `--agent-token-id`) |
-| `mast audit verify`, `archive`, `verify-archive` | Check and archive the Audit Log offline |
+| `mast audit verify`, `checkpoint`, `export-key`, `archive`, `verify-archive` | Check, sign, and archive the Audit Log |
 | `mast recovery export`, `restore` | Export or use a Recovery Kit |
 | `mast mfa disable <username>` | Turn off two-factor sign-in for a locked-out User |
 
 - **Remote commands** (`login` through `apply`, `audit list`, and `health`) talk to `MAST_URL`, default `http://127.0.0.1:8443`. Any other host must use `https://`.
-- **Offline commands** (`init`, `audit verify`, `audit archive`, `audit verify-archive`, `recovery`, `mfa`) open the database file directly with `--db`. Read-only checks (`mast audit verify`) can run against a live container via `docker exec mast mast audit verify`; write commands (`init`, `audit archive`, `recovery restore`, `mfa disable`) require stopping MAST first.
+- **Offline commands** (`init`, `audit verify`, `audit checkpoint`, `audit export-key`, `audit archive`, `audit verify-archive`, `recovery`, `mfa`) open the database file directly with `--db`. Read-only checks (`mast audit verify`, `mast audit export-key`) can run against a live container via `docker exec mast mast audit verify`; write commands (`init`, `audit checkpoint`, `audit archive`, `recovery restore`, `mfa disable`) require stopping MAST first (or use `POST /api/v1/audit/checkpoint` while MAST is running).
 
 **Scripting.** Add `--json` to any remote command. Set `MAST_USERNAME` and `MAST_PASSWORD` to sign in without a browser, plus `MAST_TOTP_CODE` if two-factor is on. You can also reuse a session with `MAST_SESSION_COOKIE` and `MAST_SESSION_URL`. Without a terminal, `mast grant set` refuses to allow calls or drop rules unless you pass `--plan-digest` with the digest from `--dry-run`.
 
-### Archive the Audit Log
+### Archive and verify the Audit Log
 
-Stop MAST first. (With a stopped container, run the same commands through `docker run --rm -v mast-data:/data ghcr.io/thisisryanswift/mast:v1.0.1 audit ...`.) Archiving verifies the oldest events, writes them to a new file, and then removes them from the database:
+Stop MAST first before running offline write commands (`audit checkpoint`, `audit archive`), or call `POST /api/v1/audit/checkpoint` while MAST is running. On initial setup, export the existing `0600` signing key's public hybrid `Ed25519 + ML-DSA-65` verifying key and record an initial signed checkpoint receipt off-host:
 
 ```sh
+mast audit export-key --db ./mast.db --out audit-verifying-key.json
+mast audit checkpoint --db ./mast.db --out audit-checkpoint.json
+```
+
+Before signing a new checkpoint or archiving (with MAST stopped; for a stopped container, run `docker run --rm -v mast-data:/data ghcr.io/thisisryanswift/mast:v1.0.1 audit ...`), verify the database against your off-host verifying key and last pinned receipt **first**, archive old events (writing `audit.jsonl` and `audit.jsonl.manifest.json`), and then record a fresh post-archive checkpoint receipt:
+
+```sh
+mast audit verify --db ./mast.db \
+  --verifying-key audit-verifying-key.json \
+  --expect-checkpoint audit-checkpoint.json
 mast audit archive --db ./mast.db --out audit.jsonl --older-than-days 90 --vacuum
-mast audit verify --db ./mast.db
+mast audit checkpoint --db ./mast.db --out audit-checkpoint-next.json
+mast audit verify --db ./mast.db \
+  --verifying-key audit-verifying-key.json \
+  --expect-checkpoint audit-checkpoint-next.json
 ```
 
-It prints `archive_sha256_hex` and `to_seq`. Store both somewhere else, and use them to check the file later:
+Verify the archived segment and its detached hybrid signature offline against your off-host verifying key:
 
 ```sh
-mast audit verify-archive audit.jsonl \
-  --expected-sha256 "$ARCHIVE_SHA256" --expected-end-seq "$TO_SEQ"
+mast audit verify-archive audit.jsonl --verifying-key audit-verifying-key.json
 ```
 
-To cut by position instead of age, use `--before-seq N`, which archives events below `N`.
+Unpinned `mast audit verify` (without `--verifying-key`) only checks self-consistency against public keys stored in SQLite; `--verifying-key` authenticates the signer through the retained signed checkpoint's `seq`, and `--expect-checkpoint` pins `(seq, event_hash_hex)` against a replayed live event or the latest archive boundary to detect rollback or wipe-and-resign (record a fresh checkpoint receipt after archiving, as receipts older than the latest archive boundary fail closed). Events appended after the latest signed checkpoint are covered only by the unkeyed `SHA-512` chain until the next checkpoint is signed. To cut by position instead of age, use `--before-seq N`, which archives events below `N`.
 
 ## Threat model & security boundaries
 
@@ -371,7 +385,7 @@ To cut by position instead of age, use `--before-seq N`, which archives events b
 - **Host compromise:** Root on the MAST host can read unlocked keys from memory and `mast-host.key` from disk. Put sensitive Credentials in `ram_locked` Vaults.
 - **Misuse of allowed calls and checked-out logins:** A prompt-injected Agent can still abuse any capability marked `allow`, and a checked-out plaintext password cannot be recalled by MAST.
 - **Stolen Agent tokens:** Valid within that Agent's Grants until revoked or expired.
-- **Database write access:** The SHA-512 audit chain is tamper-evident, not signed. Keep a copy of the latest hash and sequence number off-host if you need tamper detection against a database writer.
+- **Database write access:** Live and archived Audit Log checkpoints authenticate history up through `signed_checkpoint.seq` using `mast-audit-signing.key` (`0600`, stored outside SQLite); events appended after the newest signed checkpoint are protected only by the unkeyed `SHA-512` hash chain until checkpointed. Unpinned `mast audit verify` checks self-consistency only; keep the exported public verifying key (`mast audit export-key` or `GET /api/v1/audit/verifying-key`) and latest signed checkpoint receipt off-host (checkpointing again after archiving) so `mast audit verify --verifying-key ... --expect-checkpoint ...` and `mast audit verify-archive --verifying-key ...` detect SQLite rewrites, rollbacks to older checkpoints, and wipe-and-resign attacks prior to the pinned receipt.
 - **Network, CA key, and notification hygiene:** Terminate TLS in front of MAST, keep the `CONNECT` proxy on loopback or a private network, protect `mast-host.key` and `ca/mast-proxy-ca.key` (clients trusting the CA trust anything signed by it), and keep `ntfy` topics private when one-tap approvals are enabled.
 
 See [`SECURITY.md`](SECURITY.md) for vulnerability reporting and cryptographic details.

@@ -41,6 +41,65 @@ impl fmt::Display for CryptoSuiteId {
     }
 }
 
+/// Versioned hybrid signature suite identifiers for MAST-owned audit checkpoints (ADR 0002).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AuditSignatureSuiteId {
+    #[serde(rename = "ed25519-mldsa65-v1")]
+    Ed25519MlDsa65V1,
+}
+
+impl AuditSignatureSuiteId {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ed25519MlDsa65V1 => "ed25519-mldsa65-v1",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ed25519-mldsa65-v1" => Some(Self::Ed25519MlDsa65V1),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AuditSignatureSuiteId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Scope of a signed audit checkpoint (`live` chain head vs pruned `archive` segment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditCheckpointKind {
+    Live,
+    Archive,
+}
+
+impl AuditCheckpointKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Archive => "archive",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "live" => Some(Self::Live),
+            "archive" => Some(Self::Archive),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AuditCheckpointKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Versioned encrypted envelope serialized into SQLite BLOB columns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedEnvelope {

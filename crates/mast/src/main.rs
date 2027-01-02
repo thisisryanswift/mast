@@ -234,6 +234,10 @@ enum Command {
         bind: SocketAddr,
         #[command(flatten)]
         storage: StorageArgs,
+        /// Hybrid Ed25519 + ML-DSA-65 signing key file for Audit Log checkpoints (defaults to
+        /// `<db dir>/mast-audit-signing.key`, created 0600 if missing).
+        #[arg(long, env = "MAST_AUDIT_SIGNING_KEY", hide_env_values = true)]
+        audit_signing_key: Option<PathBuf>,
         /// Externally visible origin (defaults to http://<bind>).
         #[arg(long, env = "MAST_PUBLIC_URL", hide_env_values = true)]
         public_url: Option<String>,
@@ -304,6 +308,10 @@ enum Command {
         password_env: String,
         #[command(flatten)]
         storage: StorageArgs,
+        /// Hybrid Ed25519 + ML-DSA-65 signing key file for Audit Log checkpoints (defaults to
+        /// `<db dir>/mast-audit-signing.key`, created 0600 if missing).
+        #[arg(long, env = "MAST_AUDIT_SIGNING_KEY", hide_env_values = true)]
+        audit_signing_key: Option<PathBuf>,
         /// Directory for the Recovery Kit and its one-time secret key (defaults to the db directory).
         #[arg(long)]
         recovery_dir: Option<PathBuf>,
@@ -409,7 +417,46 @@ enum AuditCommand {
         #[command(flatten)]
         remote: RemoteArgs,
     },
-    /// Offline only. Write a verified JSONL prefix and prune it, retaining the live head.
+    /// Export the public hybrid Ed25519 + ML-DSA-65 verifying key for off-host storage.
+    #[command(visible_alias = "verifying-key")]
+    ExportKey {
+        #[arg(
+            long,
+            default_value = "./mast.db",
+            env = "MAST_DB",
+            hide_env_values = true
+        )]
+        db: PathBuf,
+        /// Existing 0600 audit signing key file (defaults to `<db dir>/mast-audit-signing.key`).
+        #[arg(long, env = "MAST_AUDIT_SIGNING_KEY", hide_env_values = true)]
+        audit_signing_key: Option<PathBuf>,
+        /// Optional new file to write the exported public verifying key JSON document.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Offline only. Sign and store a live checkpoint at the current Audit Log head.
+    Checkpoint {
+        #[arg(
+            long,
+            default_value = "./mast.db",
+            env = "MAST_DB",
+            hide_env_values = true
+        )]
+        db: PathBuf,
+        /// Audit signing key file (defaults to `<db dir>/mast-audit-signing.key`, created 0600 if missing).
+        #[arg(long, env = "MAST_AUDIT_SIGNING_KEY", hide_env_values = true)]
+        audit_signing_key: Option<PathBuf>,
+        /// Optional new file to write a detached JSON copy of the signed checkpoint receipt.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Offline only. Write a verified JSONL prefix, detached signed manifest, and prune the prefix.
     Archive {
         #[arg(
             long,
@@ -418,9 +465,15 @@ enum AuditCommand {
             hide_env_values = true
         )]
         db: PathBuf,
+        /// Audit signing key file (defaults to `<db dir>/mast-audit-signing.key`, created 0600 if missing).
+        #[arg(long, env = "MAST_AUDIT_SIGNING_KEY", hide_env_values = true)]
+        audit_signing_key: Option<PathBuf>,
         /// New, private archive file (never overwritten).
         #[arg(long)]
         out: PathBuf,
+        /// Detached signed manifest path (defaults to `<out>.manifest.json`; never overwritten).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
         /// Archive the contiguous prefix older than this many days.
         #[arg(
             long,
@@ -435,9 +488,16 @@ enum AuditCommand {
         #[arg(long)]
         vacuum: bool,
     },
-    /// Verify a JSONL segment. Compare the reported SHA-256 with the saved archive summary.
+    /// Verify a JSONL segment and optional detached hybrid-signed manifest.
     VerifyArchive {
         file: PathBuf,
+        /// Detached signed manifest path (defaults to `<file>.manifest.json` when `--verifying-key`
+        /// is supplied or when `<file>.manifest.json` exists next to `<file>`).
+        #[arg(long, value_name = "PATH")]
+        manifest: Option<PathBuf>,
+        /// Trusted exported public verifying key file (`mast-vk1-...` or JSON from `export-key`).
+        #[arg(long, value_name = "PATH")]
+        verifying_key: Option<PathBuf>,
         /// Trusted SHA-512 head of the preceding segment.
         #[arg(long)]
         expected_prev_hash: Option<String>,
@@ -450,7 +510,7 @@ enum AuditCommand {
         #[arg(long)]
         expected_end_seq: Option<i64>,
     },
-    /// Verify the live SHA-512 chain from genesis or the latest archive checkpoint.
+    /// Verify the live SHA-512 chain and hybrid Ed25519 + ML-DSA-65 signed checkpoints.
     Verify {
         #[arg(
             long,
@@ -459,6 +519,15 @@ enum AuditCommand {
             hide_env_values = true
         )]
         db: PathBuf,
+        /// Trusted exported public verifying key file (`mast-vk1-...` or JSON from `export-key`).
+        /// Requires at least one signed checkpoint and fails closed on unsigned or forged checkpoints.
+        #[arg(long, value_name = "PATH")]
+        verifying_key: Option<PathBuf>,
+        /// Trusted off-host signed checkpoint receipt JSON (from `audit checkpoint --out` or
+        /// `POST /api/v1/audit/checkpoint`). Requires `--verifying-key` and fails closed on
+        /// rollback, truncation, or full-chain re-signing.
+        #[arg(long, value_name = "PATH", requires = "verifying_key")]
+        expect_checkpoint: Option<PathBuf>,
     },
 }
 
@@ -866,6 +935,7 @@ pub(crate) async fn open_store(db: &std::path::Path) -> Result<SqliteStore, Stri
 struct ServeArgs {
     bind: SocketAddr,
     storage: StorageArgs,
+    audit_signing_key: Option<PathBuf>,
     public_url: Option<String>,
     jit_hold_secs: u64,
     session_ttl_hours: i64,
@@ -913,6 +983,7 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     let ServeArgs {
         bind,
         storage,
+        audit_signing_key,
         public_url,
         jit_hold_secs,
         session_ttl_hours,
@@ -930,12 +1001,17 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     let store = Arc::new(open_store(&storage.db).await?);
     let host_key =
         mast_crypto::load_or_create_host_key(&storage.host_key).map_err(|e| e.to_string())?;
+    let audit_signing_key_path =
+        offline::resolve_audit_signing_key_path(audit_signing_key, &storage.db);
+    let audit_signing_key = mast_crypto::load_or_create_audit_signing_key(&audit_signing_key_path)
+        .map_err(|e| format!("{e} ({})", audit_signing_key_path.display()))?;
     let default_public = if bind.ip().is_unspecified() {
         format!("http://localhost:{}", bind.port())
     } else {
         format!("http://{bind}")
     };
     let mut config = ServerConfig::new(public_url.unwrap_or(default_public));
+    config.audit_signing_key = Some(Arc::new(audit_signing_key));
     config.jit_hold = Duration::from_secs(jit_hold_secs);
     config.session_ttl_ms = session_ttl_hours * 3_600_000;
     config.proxy_timeout = Duration::from_secs(proxy_timeout_secs);
@@ -1160,6 +1236,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
         Command::Serve {
             bind,
             storage,
+            audit_signing_key,
             public_url,
             jit_hold_secs,
             session_ttl_hours,
@@ -1173,6 +1250,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             serve(ServeArgs {
                 bind,
                 storage,
+                audit_signing_key,
                 public_url,
                 jit_hold_secs,
                 session_ttl_hours,
@@ -1192,6 +1270,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
             email,
             password_env,
             storage,
+            audit_signing_key,
             recovery_dir,
         } => {
             offline::init(offline::InitArgs {
@@ -1201,6 +1280,7 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                 password_env,
                 db: storage.db,
                 host_key: storage.host_key,
+                audit_signing_key,
                 recovery_dir,
             })
             .await
@@ -1242,18 +1322,53 @@ async fn run(command: Command) -> Result<ExitCode, String> {
         }
         Command::Audit {
             command:
+                AuditCommand::ExportKey {
+                    db,
+                    audit_signing_key,
+                    out,
+                    json,
+                },
+        } => offline::audit_export_key(&db, audit_signing_key.as_deref(), out.as_deref(), json),
+        Command::Audit {
+            command:
+                AuditCommand::Checkpoint {
+                    db,
+                    audit_signing_key,
+                    out,
+                    json,
+                },
+        } => {
+            offline::audit_checkpoint(&db, audit_signing_key.as_deref(), out.as_deref(), json).await
+        }
+        Command::Audit {
+            command:
                 AuditCommand::Archive {
                     db,
+                    audit_signing_key,
                     out,
+                    manifest,
                     older_than_days,
                     before_seq,
                     vacuum,
                 },
-        } => offline::audit_archive(&db, &out, older_than_days, before_seq, vacuum).await,
+        } => {
+            offline::audit_archive(
+                &db,
+                audit_signing_key.as_deref(),
+                &out,
+                manifest.as_deref(),
+                older_than_days,
+                before_seq,
+                vacuum,
+            )
+            .await
+        }
         Command::Audit {
             command:
                 AuditCommand::VerifyArchive {
                     file,
+                    manifest,
+                    verifying_key,
                     expected_prev_hash,
                     expected_start_seq,
                     expected_sha256,
@@ -1261,18 +1376,29 @@ async fn run(command: Command) -> Result<ExitCode, String> {
                 },
         } => offline::verify_archive(
             &file,
+            manifest.as_deref(),
+            verifying_key.as_deref(),
             expected_prev_hash.as_deref(),
             expected_start_seq,
             expected_sha256.as_deref(),
             expected_end_seq,
         ),
         Command::Audit {
-            command: AuditCommand::Verify { db },
-        } => match offline::audit_verify(&db).await {
-            Ok(true) => Ok(()),
-            Ok(false) => return Ok(ExitCode::from(2)),
-            Err(error) => Err(error),
-        },
+            command:
+                AuditCommand::Verify {
+                    db,
+                    verifying_key,
+                    expect_checkpoint,
+                },
+        } => {
+            match offline::audit_verify(&db, verifying_key.as_deref(), expect_checkpoint.as_deref())
+                .await
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => return Ok(ExitCode::from(2)),
+                Err(error) => Err(error),
+            }
+        }
         Command::Vault { command } => match command {
             VaultCommand::List { remote } => remote::vault_list(&remote.config()?).await,
             VaultCommand::Create {

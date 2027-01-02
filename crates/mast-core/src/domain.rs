@@ -1,4 +1,6 @@
-use crate::crypto_types::{CryptoSuiteId, UnmatchedHostPolicy, VaultLockPolicy, WrapperKind};
+use crate::crypto_types::{
+    AuditSignatureSuiteId, CryptoSuiteId, UnmatchedHostPolicy, VaultLockPolicy, WrapperKind,
+};
 use crate::id::*;
 use crate::secret::SecretBytes;
 use serde::{Deserialize, Serialize};
@@ -1012,6 +1014,24 @@ pub struct AuditEvent {
     pub event_hash: Vec<u8>,
 }
 
+/// Hybrid signature metadata attached to a live or archived audit checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditCheckpointSignature {
+    pub suite_id: AuditSignatureSuiteId,
+    pub key_id: String,
+    pub public_key: String,
+    pub signature: Vec<u8>,
+    pub signed_at: i64,
+}
+
+/// Signed checkpoint anchoring an unpruned live Audit Event at `seq`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveAuditCheckpoint {
+    pub seq: i64,
+    pub event_hash: Vec<u8>,
+    pub signature: AuditCheckpointSignature,
+}
+
 /// Last Audit Event in a durably archived segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditCheckpoint {
@@ -1020,6 +1040,7 @@ pub struct AuditCheckpoint {
     pub archived_count: i64,
     pub archive_sha256: Vec<u8>,
     pub archived_at: i64,
+    pub signature: Option<AuditCheckpointSignature>,
 }
 
 /// Input payload for appending a new hash-chained AuditEvent (seq/hashes computed atomically by store).

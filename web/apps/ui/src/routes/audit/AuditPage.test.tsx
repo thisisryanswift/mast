@@ -119,6 +119,7 @@ describe("Audit Log", () => {
         "cli_login_approved",
         "cli_login_denied",
         "audit.archived",
+        "audit.checkpoint_signed",
       ]),
     );
 
@@ -625,6 +626,48 @@ describe("Audit Log", () => {
 
       await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
       expect(tokenSelect.value).toBe("");
+      unmount();
+    }
+  });
+
+  it("renders hybrid signed checkpoint metadata and signature failure notices for both Admins and Members", async () => {
+    const keyId = "d".repeat(64);
+    let sigValid = true;
+    for (const role of ["admin", "member"] as const) {
+      sigValid = true;
+      const api = stubApi({
+        ...lookups,
+        authStatus: async () => authStatus({ authenticated: true, user: user({ role }) }),
+        listUsers: async () => ({ users: [user({ role: "admin" })] }),
+        listAudit: async () => ({ events: [entry], next_before_seq: null }),
+        verifyAudit: async () => ({
+          valid: sigValid,
+          checked_count: 12,
+          first_invalid_seq: sigValid ? null : 12,
+          head_hash_hex: entry.event_hash_hex,
+          signature_valid: sigValid,
+          signed_checkpoint: {
+            seq: 12,
+            event_hash_hex: entry.event_hash_hex,
+            kind: "live" as const,
+            suite_id: "ed25519-mldsa65-v1" as const,
+            key_id: keyId,
+            signed_at: entry.occurred_at,
+          },
+        }),
+      });
+      const { unmount } = renderWithAuth(<AuditPage />, api, "/audit", "/audit");
+      await screen.findByRole("list", { name: "Audit Events" });
+
+      const verifyBtn = screen.getByRole("button", { name: "Verify SHA-512 Chain" });
+      await userEvent.click(verifyBtn);
+      expect(await screen.findByText("Signed live checkpoint #12")).toBeInTheDocument();
+      expect(screen.getByText("ed25519-mldsa65-v1")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Copy key ID" })).toBeInTheDocument();
+
+      sigValid = false;
+      await userEvent.click(verifyBtn);
+      expect(await screen.findByText(/Checkpoint hybrid signature verification failed/)).toBeInTheDocument();
       unmount();
     }
   });

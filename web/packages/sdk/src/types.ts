@@ -1063,6 +1063,34 @@ export type AuditQuery = {
   agent_token_id?: string;
 };
 export type AuditListResponse = { events: AuditEventDto[]; next_before_seq: number | null };
+export type AuditSignatureSuiteId = "ed25519-mldsa65-v1";
+export type AuditCheckpointKind = "live" | "archive";
+export type AuditVerifyingKeyResponse = {
+  v: 1;
+  suite_id: AuditSignatureSuiteId;
+  key_id: string;
+  public_key: string;
+};
+export type AuditSignedCheckpointDto = {
+  seq: number;
+  event_hash_hex: string;
+  kind: AuditCheckpointKind;
+  archive_sha256_hex: string | null;
+  suite_id: AuditSignatureSuiteId;
+  key_id: string;
+  public_key: string;
+  signature: string;
+  signed_at: number;
+};
+export type AuditCheckpointResponse = { checkpoint: AuditSignedCheckpointDto };
+export type AuditSignedCheckpointSummaryDto = {
+  seq: number;
+  event_hash_hex: string;
+  kind: AuditCheckpointKind;
+  suite_id: AuditSignatureSuiteId;
+  key_id: string;
+  signed_at: number;
+};
 export type AuditVerifyResponse = {
   valid: boolean;
   checked_count: number;
@@ -1072,6 +1100,9 @@ export type AuditVerifyResponse = {
   checkpoint_hash_hex?: string | null;
   archive_sha256_hex?: string | null;
   archived_at?: number | null;
+  checkpoint_signed?: boolean | null;
+  signature_valid?: boolean | null;
+  signed_checkpoint?: AuditSignedCheckpointSummaryDto | null;
 };
 
 // §9 OIDC SSO
