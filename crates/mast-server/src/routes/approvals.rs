@@ -107,7 +107,10 @@ pub async fn list(
             stored: sealed.is_some(),
         };
         let pending = request.status == ApprovalStatus::Pending && request.expires_at > now;
-        if !summary_view && pending && let Some(sealed) = sealed {
+        if !summary_view
+            && pending
+            && let Some(sealed) = sealed
+        {
             // Once one does not fit, the rest is left out, too.
             budget -= sealed;
             if budget >= 0 {
