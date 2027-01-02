@@ -1,10 +1,28 @@
-export { MastAgentClient, MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS } from "./agent.js";
-export type { MastAgentClientOptions, McpProtocolVersion, ProxyFetchOptions } from "./agent.js";
+export {
+  LATEST_HANDSHAKE_PROTOCOL_VERSION,
+  MCP_PROTOCOL_VERSION,
+  MastAgentClient,
+  SUPPORTED_HANDSHAKE_PROTOCOL_VERSIONS,
+  SUPPORTED_MCP_PROTOCOL_VERSIONS,
+} from "./agent.js";
+export type {
+  MastAgentClientOptions,
+  McpCallOptions,
+  McpHandshakeProtocolVersion,
+  McpProtocolVersion,
+  ProxyFetchOptions,
+} from "./agent.js";
 export { MastAdminClient } from "./admin.js";
 export type { MastAdminClientOptions } from "./admin.js";
 export { MastSdkError, MastApprovalPendingError, MastPolicyDeniedError } from "./errors.js";
 export type { MastErrorCode, ErrorEnvelope } from "./errors.js";
-export { encodeMcpHeaderValue, parseMcpCallResult, unwrapMcpOutcome } from "./mcp.js";
+export {
+  deriveMcpParamHeaders,
+  encodeMcpHeaderValue,
+  isSafeMcpParamSuffix,
+  parseMcpCallResult,
+  unwrapMcpOutcome,
+} from "./mcp.js";
 export type {
   McpCallOutcome,
   McpContent,

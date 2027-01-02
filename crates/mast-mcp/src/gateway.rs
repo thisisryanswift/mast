@@ -32,10 +32,12 @@ use crate::endpoint::{service_endpoint, upstream};
 use crate::jit_hook::JitApprovalHook;
 use crate::oauth::OAuthConnections;
 use crate::protocol::{
-    ERR_UNSUPPORTED_PROTOCOL_VERSION, LATEST_MCP_PROTOCOL_VERSION, METHOD_HEADER, NAME_HEADER,
-    PROTOCOL_HEADER, discover_result, negotiate_initialize_version, sanitize_downstream_request,
+    LATEST_MCP_PROTOCOL_VERSION, PROTOCOL_HEADER, discover_result, expected_target_name,
+    finalize_local_rpc_response, is_stateless_rejection_code, method_not_allowed_response,
+    negotiate_initialize_version, prepare_upstream_initialize_body, sanitize_downstream_request,
     sanitize_server_capabilities, server_discover_request, set_protocol_header,
-    validate_non_post_headers, validate_post_protocol,
+    strip_routing_and_param_headers, supported_handshake_version,
+    validate_incoming_mcp_param_headers, validate_non_post_headers, validate_post_protocol,
 };
 use crate::sse;
 use access::CallAccess;
@@ -147,6 +149,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
     pub(crate) async fn handle_pooled_post(
         &self,
         mut req: McpHttpRequest,
+        downstream_version: Option<&'static str>,
     ) -> MastResult<McpHttpResponse> {
         if req.method != Method::POST {
             return Err(MastError::Validation("Unsupported MCP HTTP method".into()));
@@ -156,9 +159,9 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         // Downstream session, protocol and routing headers describe the Bundle call, not this upstream.
         req.headers.remove(SESSION_HEADER);
         req.headers.remove(PROTOCOL_HEADER);
-        req.headers.remove(METHOD_HEADER);
-        req.headers.remove(NAME_HEADER);
-        let value = parse_request(&req.body)?;
+        strip_routing_and_param_headers(&mut req.headers);
+        let mut value = parse_request(&req.body)?;
+        sanitize_downstream_request(&mut value)?;
         req.body = value.to_string().into();
         let rpc = Rpc::parse(&value)?;
         if matches!(rpc.method, "initialize" | "notifications/initialized") {
@@ -175,10 +178,29 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .forward_post(&req, &access, &rpc, &transport, false)
             .await?
         {
-            PostResult::Local(response) => Ok(response),
+            PostResult::Local(mut response) => {
+                finalize_local_rpc_response(&mut response, rpc.method, downstream_version);
+                if let Some(ver) = downstream_version {
+                    set_protocol_header(&mut response.headers, ver);
+                }
+                Ok(response)
+            }
             PostResult::Upstream(response) => {
-                let headers = response_headers(&response);
-                Ok(proxy_response(response, headers))
+                let mut headers = response_headers(&response);
+                if response.status().is_success()
+                    && let Some(ver) = downstream_version
+                {
+                    set_protocol_header(&mut headers, ver);
+                }
+                self.sanitize_post_response(
+                    &access,
+                    response,
+                    headers,
+                    &rpc,
+                    downstream_version,
+                    req.now_ms,
+                )
+                .await
             }
         }
     }
@@ -199,23 +221,15 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 Ok(ver) => ver,
                 Err(response) => return Ok(response),
             };
-            if req.method == Method::DELETE && resolved.key.is_none() {
-                return Err(unknown_session());
-            }
             // Stateless MCP 2026-07-28 removed protocol-level GET streams and session DELETE.
             if effective_ver == Some(LATEST_MCP_PROTOCOL_VERSION) && downstream.is_none() {
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                let error = serde_json::json!({"error": {
-                    "code": "internal_error",
-                    "message": "MCP 2026-07-28 stateless transport does not support GET or DELETE",
-                    "details": {},
-                }});
-                return Ok(McpHttpResponse {
-                    status: StatusCode::METHOD_NOT_ALLOWED,
-                    headers,
-                    body: McpResponseBody::Bytes(error.to_string().into()),
-                });
+                return Ok(method_not_allowed_response(
+                    "POST",
+                    "MCP 2026-07-28 stateless transport does not support GET or DELETE",
+                ));
+            }
+            if req.method == Method::DELETE && resolved.key.is_none() {
+                return Err(unknown_session());
             }
             // Bridged legacy session backed by a stateless 2026-07-28 upstream: end local session cleanly.
             if req.method == Method::DELETE
@@ -264,7 +278,12 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 return Ok(McpHttpResponse {
                     status: response.status(),
                     headers,
-                    body: McpResponseBody::Stream(self.filtered_events(&access, response)),
+                    body: McpResponseBody::Stream(self.filtered_events_with(
+                        &access,
+                        response,
+                        None,
+                        effective_ver,
+                    )),
                 });
             }
             return Ok(proxy_response(response, headers));
@@ -285,10 +304,29 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 Err(response) => return Ok(response),
             }
         };
+        {
+            let rpc = Rpc::parse(&value)?;
+            if rpc.method == "tools/call" {
+                let cached_schema = expected_target_name(&value, rpc.method).and_then(|target| {
+                    cached_tools(&access.service).ok().and_then(|tools| {
+                        tools
+                            .into_iter()
+                            .find(|t| t.name == target)
+                            .and_then(|t| t.input_schema)
+                    })
+                });
+                if let Err(response) =
+                    validate_incoming_mcp_param_headers(&req.headers, cached_schema.as_ref(), &rpc)
+                {
+                    return Ok(response);
+                }
+            }
+        }
         sanitize_downstream_request(&mut value)?;
         // Forward only the inspected representation, including when JSON contained
         // duplicate object keys and the upstream parser resolves them differently.
         req.body = value.to_string().into();
+        strip_routing_and_param_headers(&mut req.headers);
         let rpc = Rpc::parse(&value)?;
 
         if rpc.method == "server/discover" {
@@ -337,8 +375,6 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let use_pooled = downstream.is_none() && effective_ver == Some(LATEST_MCP_PROTOCOL_VERSION);
         if use_pooled {
             req.headers.remove(PROTOCOL_HEADER);
-            req.headers.remove(METHOD_HEADER);
-            req.headers.remove(NAME_HEADER);
         }
         let transport = Transport {
             endpoint,
@@ -350,6 +386,7 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .await?;
         match result {
             PostResult::Local(mut response) => {
+                finalize_local_rpc_response(&mut response, rpc.method, effective_ver);
                 if let Some(ver) = effective_ver {
                     set_protocol_header(&mut response.headers, ver);
                 }
@@ -373,7 +410,15 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                         }
                     }
                 }
-                Ok(proxy_response(response, headers))
+                self.sanitize_post_response(
+                    &access,
+                    response,
+                    headers,
+                    &rpc,
+                    effective_ver,
+                    req.now_ms,
+                )
+                .await
             }
         }
     }
@@ -416,13 +461,16 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 set_protocol_header(&mut out.headers, reply_version);
                 return Ok(out);
             }
-            if !matches!(
-                msg["error"]["code"].as_i64(),
-                Some(ERR_UNSUPPORTED_PROTOCOL_VERSION | -32601)
-            ) {
+            if !msg["error"]["code"]
+                .as_i64()
+                .is_some_and(is_stateless_rejection_code)
+            {
                 return Err(upstream("Invalid upstream server/discover response"));
             }
-        } else if response.status() != StatusCode::BAD_REQUEST {
+        } else if !matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+        ) {
             let headers = response_headers(&response);
             return Ok(proxy_response(response, headers));
         }
@@ -489,11 +537,28 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
             .and_then(|p| p.get("protocolVersion"))
             .and_then(Value::as_str)
             .or(effective_ver);
+        let target_ver = negotiate_initialize_version(requested);
+        // `initialize` is a handshake-era request (`<= 2025-11-25`): never forward
+        // `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method`, `Mcp-Name`, or modern `_meta` keys.
+        let mut up_req = McpHttpRequest {
+            method: Method::POST,
+            service_id: req.service_id.clone(),
+            endpoint_path: req.endpoint_path.clone(),
+            headers: HeaderMap::new(),
+            body: prepare_upstream_initialize_body(rpc.value(), target_ver).into(),
+            now_ms: req.now_ms,
+        };
+        if let Some(authz) = req.headers.get(http::header::AUTHORIZATION) {
+            up_req
+                .headers
+                .insert(http::header::AUTHORIZATION, authz.clone());
+        }
         let response = self
-            .send(req, Caller::Agent(access), &direct, &auth)
+            .send(&up_req, Caller::Agent(access), &direct, &auth)
             .await?;
 
-        if response.status() == StatusCode::BAD_REQUEST {
+        let status = response.status();
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
             if is_stateless_rejection(response).await
                 && let Some(bridged) = self
                     .bridge_stateless_initialize(access, &direct, &auth, rpc, requested, req.now_ms)
@@ -509,12 +574,12 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 "details": {},
             }});
             return Ok(McpHttpResponse {
-                status: StatusCode::BAD_REQUEST,
+                status,
                 headers,
                 body: McpResponseBody::Bytes(error.to_string().into()),
             });
         }
-        if !response.status().is_success() {
+        if !status.is_success() {
             let headers = response_headers(&response);
             return Ok(proxy_response(response, headers));
         }
@@ -524,39 +589,37 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let mut msg = tokio::time::timeout(RPC_TIMEOUT, sse::matching_result(response, id))
             .await
             .map_err(|_| sse::stream_error())??;
-        if matches!(
-            msg["error"]["code"].as_i64(),
-            Some(ERR_UNSUPPORTED_PROTOCOL_VERSION | -32601)
-        ) && let Some(bridged) = self
-            .bridge_stateless_initialize(access, &direct, &auth, rpc, requested, req.now_ms)
-            .await?
+        if msg["error"]["code"]
+            .as_i64()
+            .is_some_and(is_stateless_rejection_code)
+            && let Some(bridged) = self
+                .bridge_stateless_initialize(access, &direct, &auth, rpc, requested, req.now_ms)
+                .await?
         {
             return Ok(bridged);
         }
 
+        let up_ver = msg["result"]["protocolVersion"]
+            .as_str()
+            .and_then(supported_handshake_version)
+            .ok_or_else(|| upstream("Unsupported upstream MCP protocol version"))?;
         if let Some(caps) = msg.get("result").and_then(|r| r.get("capabilities")) {
             let safe = sanitize_server_capabilities(Some(caps), true);
             msg["result"]["capabilities"] = safe;
         }
-        let negotiated_proto = msg["result"]["protocolVersion"]
-            .as_str()
-            .and_then(|v| HeaderValue::from_str(v).ok());
+        let negotiated_proto = HeaderValue::from_static(up_ver);
         let mapped = self
             .map_response_session_headers(
                 access,
                 None,
                 &resp_headers,
-                negotiated_proto.clone(),
+                Some(negotiated_proto.clone()),
                 true,
                 false,
             )
             .await?;
         let mut out = McpHttpResponse::json(&msg);
-        if let Some(proto) =
-            negotiated_proto.or_else(|| effective_ver.and_then(|v| HeaderValue::from_str(v).ok()))
-        {
-            out.headers.insert(PROTOCOL_HEADER, proto);
-        }
+        out.headers.insert(PROTOCOL_HEADER, negotiated_proto);
         if let Some(session) = mapped {
             set_session_header(&mut out.headers, &session)?;
         }

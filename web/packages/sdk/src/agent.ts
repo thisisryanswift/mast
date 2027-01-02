@@ -1,6 +1,7 @@
 import { MastSdkError } from "./errors.js";
 import { enc, normalizeBaseUrl, readJson, resolveFetch, type FetchLike, type HttpOptions } from "./http.js";
 import {
+  deriveMcpParamHeaders,
   encodeMcpHeaderValue,
   extractRpcResponse,
   parseMcpCallResult,
@@ -19,6 +20,7 @@ import type {
 } from "./types.js";
 
 export const MCP_PROTOCOL_VERSION = "2026-07-28";
+export const LATEST_HANDSHAKE_PROTOCOL_VERSION = "2025-11-25";
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
   "2026-07-28",
   "2025-11-25",
@@ -26,10 +28,19 @@ export const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
   "2025-03-26",
   "2024-11-05",
 ] as const;
+export const SUPPORTED_HANDSHAKE_PROTOCOL_VERSIONS = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+] as const;
 export type McpProtocolVersion = (typeof SUPPORTED_MCP_PROTOCOL_VERSIONS)[number];
+export type McpHandshakeProtocolVersion = (typeof SUPPORTED_HANDSHAKE_PROTOCOL_VERSIONS)[number];
 
 const SESSION_HEADER = "mcp-session-id";
 const META_PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities";
+const MAX_ERROR_PROBE_BYTES = 64 * 1024;
 
 type NegotiatedSession = {
   session: string | null;
@@ -38,15 +49,56 @@ type NegotiatedSession = {
   statelessModern: boolean;
 };
 
-function isSupportedProtocolVersion(v: unknown): v is McpProtocolVersion {
-  return typeof v === "string" && (SUPPORTED_MCP_PROTOCOL_VERSIONS as readonly string[]).includes(v);
+function isSupportedHandshakeVersion(v: unknown): v is McpHandshakeProtocolVersion {
+  return typeof v === "string" && (SUPPORTED_HANDSHAKE_PROTOCOL_VERSIONS as readonly string[]).includes(v);
 }
 
-function isStatelessHandshakeRejection(e: unknown): boolean {
+function isDiscoveryUnsupportedError(e: unknown): boolean {
   if (!(e instanceof MastSdkError)) return false;
-  const code = e.details.rpc_code;
-  return code === -32022 || code === -32601;
+  if (e.code === "mcp_error") {
+    const code = Number(e.details.rpc_code);
+    return code === -32601 || code === -32600 || code === -32020 || code === -32021 || code === -32022;
+  }
+  return e.status === 400;
 }
+
+async function readBoundedText(res: Response, maxBytes: number): Promise<string | null> {
+  if (!res.body) {
+    const text = await res.text();
+    return new TextEncoder().encode(text).byteLength <= maxBytes ? text : null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+export type McpCallOptions = {
+  /** Optional tool `inputSchema` override for `2026-07-28` `x-mcp-header` -> `Mcp-Param-*` derivation when `mcpListTools` was not called first. */
+  inputSchema?: Record<string, unknown>;
+};
 
 export type MastAgentClientOptions = HttpOptions & {
   /** Opaque Agent token (`mast_ag_…`). Sent only as `Authorization: Bearer`. */
@@ -73,6 +125,7 @@ export class MastAgentClient {
   readonly #fetch: FetchLike;
   readonly #clientInfo: { name: string; version: string };
   readonly #sessions = new Map<string, Promise<NegotiatedSession>>();
+  readonly #toolSchemas = new Map<string, Map<string, Record<string, unknown>>>();
   #nextId = 1;
 
   constructor(opts: MastAgentClientOptions) {
@@ -126,17 +179,21 @@ export class MastAgentClient {
   async #rpcPost(
     endpoint: string,
     payload: Record<string, unknown>,
-    state: { session: string | null; protocolVersion: McpProtocolVersion },
+    state: { session: string | null; protocolVersion: McpProtocolVersion | null },
     targetName?: string,
+    paramHeaders?: Record<string, string>,
   ): Promise<Response> {
     const headers: Record<string, string> = {
       Accept: "application/json, text/event-stream",
       "Content-Type": "application/json",
-      "MCP-Protocol-Version": state.protocolVersion,
     };
+    if (state.protocolVersion) headers["MCP-Protocol-Version"] = state.protocolVersion;
     if (state.protocolVersion === "2026-07-28" && typeof payload.method === "string") {
       headers["Mcp-Method"] = payload.method;
       if (targetName !== undefined) headers["Mcp-Name"] = encodeMcpHeaderValue(targetName);
+      if (paramHeaders) {
+        for (const [k, v] of Object.entries(paramHeaders)) headers[k] = v;
+      }
     }
     if (state.session) headers[SESSION_HEADER] = state.session;
     return this.#send(endpoint, { method: "POST", headers, body: JSON.stringify(payload) });
@@ -146,8 +203,9 @@ export class MastAgentClient {
     endpoint: string,
     method: string,
     params: Record<string, unknown> | undefined,
-    state: NegotiatedSession,
+    state: { session: string | null; protocolVersion: McpProtocolVersion | null; statelessModern: boolean },
     targetName?: string,
+    paramHeaders?: Record<string, string>,
   ) {
     const id = this.#nextId++;
     const wireParams =
@@ -157,6 +215,7 @@ export class MastAgentClient {
             _meta: {
               ...(params?._meta && typeof params._meta === "object" ? (params._meta as Record<string, unknown>) : {}),
               [META_PROTOCOL_VERSION_KEY]: state.protocolVersion,
+              [META_CLIENT_CAPABILITIES_KEY]: {},
             },
           }
         : params;
@@ -165,20 +224,24 @@ export class MastAgentClient {
       { jsonrpc: "2.0", id, method, ...(wireParams ? { params: wireParams } : {}) },
       state,
       targetName,
+      paramHeaders,
     );
     if (!res.ok) {
-      // A pure stateless 2026-07-28 server may reject `initialize` with HTTP 400 + JSON-RPC -32022/-32601.
-      if (res.status === 400 && method === "initialize") {
-        const text = await res.clone().text();
-        try {
-          extractRpcResponse(text, res.headers.get("content-type"), id);
-        } catch (rpcErr) {
-          if (rpcErr instanceof MastSdkError && rpcErr.code === "mcp_error") throw rpcErr;
+      // Pure stateless 2026-07-28 or legacy servers may reject `server/discover` or `initialize`
+      // with HTTP 400 or 404 carrying a JSON-RPC error (-32020, -32021, -32022, -32601, -32600).
+      if ((res.status === 400 || res.status === 404) && (method === "server/discover" || method === "initialize")) {
+        const text = await readBoundedText(res.clone(), MAX_ERROR_PROBE_BYTES);
+        if (text !== null) {
+          try {
+            extractRpcResponse(text, res.headers.get("content-type"), id, res.status);
+          } catch (rpcErr) {
+            if (rpcErr instanceof MastSdkError && rpcErr.code === "mcp_error") throw rpcErr;
+          }
         }
       }
       throw await MastSdkError.fromResponse(res);
     }
-    const rpc = extractRpcResponse(await res.text(), res.headers.get("content-type"), id);
+    const rpc = extractRpcResponse(await res.text(), res.headers.get("content-type"), id, res.status);
     return { rpc, res };
   }
 
@@ -198,58 +261,62 @@ export class MastAgentClient {
   }
 
   /**
-   * Lazily negotiate protocol version once per endpoint: supports dual-era `initialize`
-   * (`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`) and pure stateless `2026-07-28`
-   * servers (`server/discover`).
+   * Lazily negotiate protocol version once per endpoint: probes MCP `2026-07-28` stateless
+   * `server/discover` first, falling back cleanly to legacy `initialize` (`<= 2025-11-25`) when
+   * `server/discover` is unsupported so modern-only, dual-era, and legacy-only servers all work.
    */
   #session(endpoint: string): Promise<NegotiatedSession> {
     let s = this.#sessions.get(endpoint);
     if (!s) {
       s = (async (): Promise<NegotiatedSession> => {
-        let initOut: { rpc: ReturnType<typeof extractRpcResponse>; res: Response } | null = null;
+        let initTarget: McpHandshakeProtocolVersion = LATEST_HANDSHAKE_PROTOCOL_VERSION;
+        let discovered: McpDiscoverResult | null = null;
         try {
-          initOut = await this.#rpc(
-            endpoint,
-            "initialize",
-            { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: this.#clientInfo },
-            { session: null, protocolVersion: MCP_PROTOCOL_VERSION, statelessModern: false },
-          );
+          discovered = await this.mcpDiscover(endpoint);
         } catch (err) {
-          if (!isStatelessHandshakeRejection(err)) throw err;
+          if (!isDiscoveryUnsupportedError(err)) throw err;
         }
-        if (initOut) {
-          const { rpc, res } = initOut;
-          const initResult = (rpc.result ?? {}) as { protocolVersion?: unknown };
-          const headerVersion = res.headers.get("mcp-protocol-version");
-          const rawVersion = initResult.protocolVersion ?? headerVersion ?? MCP_PROTOCOL_VERSION;
-          if (!isSupportedProtocolVersion(rawVersion)) {
+        if (discovered) {
+          const match = SUPPORTED_MCP_PROTOCOL_VERSIONS.find((v) => discovered.supportedVersions.includes(v));
+          if (!match) {
             throw new MastSdkError(
               200,
               "mcp_error",
-              `Unsupported MCP protocol version: ${String(rawVersion)}`,
-              { rpc_code: -32022, requested: MCP_PROTOCOL_VERSION, negotiated: rawVersion },
+              "MCP server advertised no mutually supported protocol version",
+              { rpc_code: -32022, supported: discovered.supportedVersions },
             );
           }
-          const session = res.headers.get(SESSION_HEADER);
-          const ack = await this.#rpcPost(
-            endpoint,
-            { jsonrpc: "2.0", method: "notifications/initialized" },
-            { session, protocolVersion: rawVersion },
-          );
-          if (!ack.ok) throw await MastSdkError.fromResponse(ack);
-          return { session, protocolVersion: rawVersion, statelessModern: false };
+          if (match === "2026-07-28") {
+            return { session: null, protocolVersion: "2026-07-28", statelessModern: true };
+          }
+          initTarget = match;
         }
-        const discovered = await this.mcpDiscover(endpoint);
-        const match = SUPPORTED_MCP_PROTOCOL_VERSIONS.find((v) => discovered.supportedVersions.includes(v));
-        if (!match) {
+
+        const { rpc, res } = await this.#rpc(
+          endpoint,
+          "initialize",
+          { protocolVersion: initTarget, capabilities: {}, clientInfo: this.#clientInfo },
+          { session: null, protocolVersion: null, statelessModern: false },
+        );
+        const initResult = (rpc.result ?? {}) as { protocolVersion?: unknown };
+        const headerVersion = res.headers.get("mcp-protocol-version");
+        const rawVersion = initResult.protocolVersion ?? headerVersion ?? initTarget;
+        if (!isSupportedHandshakeVersion(rawVersion)) {
           throw new MastSdkError(
             200,
             "mcp_error",
-            "MCP server advertised no mutually supported protocol version",
-            { rpc_code: -32022, supported: discovered.supportedVersions },
+            `Unsupported MCP protocol version: ${String(rawVersion)}`,
+            { rpc_code: -32022, requested: initTarget, negotiated: rawVersion },
           );
         }
-        return { session: null, protocolVersion: match, statelessModern: match === "2026-07-28" };
+        const session = res.headers.get(SESSION_HEADER);
+        const ack = await this.#rpcPost(
+          endpoint,
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          { session, protocolVersion: rawVersion },
+        );
+        if (!ack.ok) throw await MastSdkError.fromResponse(ack);
+        return { session, protocolVersion: rawVersion, statelessModern: false };
       })();
       s.catch(() => this.#sessions.delete(endpoint));
       this.#sessions.set(endpoint, s);
@@ -262,8 +329,14 @@ export class MastAgentClient {
    * path to reset one endpoint, or omit it to reset all of them.
    */
   resetMcpSession(endpointPath?: string): void {
-    if (endpointPath === undefined) this.#sessions.clear();
-    else this.#sessions.delete(MastAgentClient.#endpoint(endpointPath));
+    if (endpointPath === undefined) {
+      this.#sessions.clear();
+      this.#toolSchemas.clear();
+    } else {
+      const endpoint = MastAgentClient.#endpoint(endpointPath);
+      this.#sessions.delete(endpoint);
+      this.#toolSchemas.delete(endpoint);
+    }
   }
 
   /**
@@ -298,6 +371,13 @@ export class MastAgentClient {
         tools.push(...r.tools);
         cursor = typeof r.nextCursor === "string" && r.nextCursor ? r.nextCursor : undefined;
       } while (cursor);
+      const schemaMap = new Map<string, Record<string, unknown>>();
+      for (const tool of tools) {
+        if (tool.inputSchema && typeof tool.inputSchema === "object" && !Array.isArray(tool.inputSchema)) {
+          schemaMap.set(tool.name, tool.inputSchema);
+        }
+      }
+      this.#toolSchemas.set(endpoint, schemaMap);
       return tools;
     });
   }
@@ -306,10 +386,24 @@ export class MastAgentClient {
    * Call a tool. Resolves to a typed outcome: `ok`, `pending_approval`, `policy_denied`,
    * `rate_limited`, or `tool_error`. Use `unwrapMcpOutcome` to throw on refusals instead.
    */
-  async mcpCall(endpointPath: string, toolName: string, args: Record<string, unknown> = {}): Promise<McpCallOutcome> {
+  async mcpCall(
+    endpointPath: string,
+    toolName: string,
+    args: Record<string, unknown> = {},
+    opts?: McpCallOptions,
+  ): Promise<McpCallOutcome> {
     const endpoint = MastAgentClient.#endpoint(endpointPath);
     return this.#withSession(endpoint, async (state) => {
-      const { rpc } = await this.#rpc(endpoint, "tools/call", { name: toolName, arguments: args }, state, toolName);
+      const schema = opts?.inputSchema ?? this.#toolSchemas.get(endpoint)?.get(toolName);
+      const paramHeaders = state.protocolVersion === "2026-07-28" ? deriveMcpParamHeaders(schema, args) : undefined;
+      const { rpc } = await this.#rpc(
+        endpoint,
+        "tools/call",
+        { name: toolName, arguments: args },
+        state,
+        toolName,
+        paramHeaders,
+      );
       return parseMcpCallResult(rpc.result);
     });
   }

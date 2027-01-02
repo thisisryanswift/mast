@@ -61,7 +61,7 @@ function utf8ToBase64(value: string): string {
 }
 
 /**
- * Encode a tool/prompt name or resource URI for the MCP `2026-07-28` `Mcp-Name` HTTP header.
+ * Encode a tool/prompt name, resource URI, or `Mcp-Param-*` value for MCP `2026-07-28` HTTP headers.
  * Plain printable ASCII without leading/trailing whitespace is sent directly; non-ASCII, control
  * characters, surrounding whitespace, and literal `=?base64?…?=` values use `=?base64?<utf8>?=`.
  */
@@ -72,6 +72,74 @@ export function encodeMcpHeaderValue(value: string): string {
     (value.startsWith(BASE64_PREFIX) && value.endsWith(BASE64_SUFFIX)) ||
     !/^[\x20-\x7e]+$/.test(value);
   return needsBase64 ? `${BASE64_PREFIX}${utf8ToBase64(value)}${BASE64_SUFFIX}` : value;
+}
+
+const TCHAR_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/;
+const RESERVED_PARAM_SUFFIXES = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "host",
+  "connection",
+  "transfer-encoding",
+  "content-length",
+  "content-type",
+  "content-encoding",
+  "accept",
+  "accept-encoding",
+  "upgrade",
+  "te",
+  "trailer",
+  "keep-alive",
+  "expect",
+]);
+
+/** Validate an `x-mcp-header` suffix (`<Name>` in `Mcp-Param-<Name>`). */
+export function isSafeMcpParamSuffix(suffix: string): boolean {
+  if (!TCHAR_RE.test(suffix)) return false;
+  const lower = suffix.toLowerCase();
+  return !lower.startsWith("mcp-") && !RESERVED_PARAM_SUFFIXES.has(lower);
+}
+
+/**
+ * Derive outbound `Mcp-Param-<Name>` headers from a tool's `inputSchema` (`x-mcp-header`
+ * property annotations) and `tools/call` arguments. Invalid or case-insensitively colliding
+ * suffixes and non-scalar argument values are ignored.
+ */
+export function deriveMcpParamHeaders(
+  inputSchema: Record<string, unknown> | undefined,
+  args: Record<string, unknown>,
+): Record<string, string> {
+  const rawProps = inputSchema?.properties;
+  if (!rawProps || typeof rawProps !== "object" || Array.isArray(rawProps)) return {};
+  const bindings = new Map<string, { headerName: string; propName: string }>();
+  const collisions = new Set<string>();
+  for (const [propName, propSchema] of Object.entries(rawProps as Record<string, unknown>)) {
+    if (!propSchema || typeof propSchema !== "object" || Array.isArray(propSchema)) continue;
+    const suffix = (propSchema as Record<string, unknown>)["x-mcp-header"];
+    if (typeof suffix !== "string" || !isSafeMcpParamSuffix(suffix)) continue;
+    const lower = suffix.toLowerCase();
+    if (collisions.has(lower)) continue;
+    if (bindings.has(lower)) {
+      bindings.delete(lower);
+      collisions.add(lower);
+      continue;
+    }
+    bindings.set(lower, { headerName: `Mcp-Param-${suffix}`, propName });
+  }
+  const headers: Record<string, string> = {};
+  for (const { headerName, propName } of bindings.values()) {
+    const val = args[propName];
+    if (typeof val === "string") {
+      headers[headerName] = encodeMcpHeaderValue(val);
+    } else if (typeof val === "boolean") {
+      headers[headerName] = val ? "true" : "false";
+    } else if (typeof val === "number" && Number.isFinite(val)) {
+      headers[headerName] = encodeMcpHeaderValue(String(val));
+    }
+  }
+  return headers;
 }
 
 /**
@@ -160,7 +228,12 @@ type JsonRpcResponse = {
 };
 
 /** Extract the JSON-RPC response with `id` from a JSON or `text/event-stream` body. */
-export function extractRpcResponse(body: string, contentType: string | null, id: number): JsonRpcResponse {
+export function extractRpcResponse(
+  body: string,
+  contentType: string | null,
+  id: number,
+  httpStatus = 200,
+): JsonRpcResponse {
   const candidates: unknown[] = [];
   if (contentType?.includes("text/event-stream")) {
     for (const event of body.split(/\r?\n\r?\n/)) {
@@ -182,15 +255,15 @@ export function extractRpcResponse(body: string, contentType: string | null, id:
       if (Array.isArray(parsed)) candidates.push(...parsed);
       else candidates.push(parsed);
     } catch {
-      throw new MastSdkError(200, "invalid_response", "MCP endpoint returned a non-JSON response");
+      throw new MastSdkError(httpStatus, "invalid_response", "MCP endpoint returned a non-JSON response");
     }
   }
   const match = candidates.find(
     (c): c is JsonRpcResponse => !!c && typeof c === "object" && (c as JsonRpcResponse).id === id,
   );
-  if (!match) throw new MastSdkError(200, "invalid_response", `No JSON-RPC response for request ${id}`);
+  if (!match) throw new MastSdkError(httpStatus, "invalid_response", `No JSON-RPC response for request ${id}`);
   if (match.error) {
-    throw new MastSdkError(200, "mcp_error", match.error.message || "MCP error", {
+    throw new MastSdkError(httpStatus, "mcp_error", match.error.message || "MCP error", {
       rpc_code: match.error.code,
       ...(match.error.data !== undefined ? { data: match.error.data } : {}),
     });

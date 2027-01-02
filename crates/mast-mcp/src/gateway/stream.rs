@@ -14,6 +14,7 @@ use super::McpGateway;
 use super::access::CallAccess;
 use super::catalog::{filter_catalogs, has_catalog};
 use crate::endpoint::upstream;
+use crate::protocol::sanitize_upstream_rpc_message;
 use crate::sse::{self, BodyStream, SseEvent};
 
 /// Checks each message against the access its Agent has when the message arrives. A stream
@@ -22,6 +23,8 @@ pub(super) struct EventFilter<S: Store + ?Sized> {
     store: Arc<S>,
     keyring: Arc<VaultKeyRing>,
     access: CallAccess,
+    method_hint: Option<String>,
+    reply_version: Option<&'static str>,
 }
 
 impl<S: Store + ?Sized + 'static> EventFilter<S> {
@@ -41,16 +44,7 @@ impl<S: Store + ?Sized + 'static> EventFilter<S> {
         let grant = self.recheck(now).await?;
         let mut value: Value =
             serde_json::from_str(data).map_err(|_| upstream("Invalid upstream MCP SSE message"))?;
-        if value.is_array() {
-            return Err(upstream("Batched upstream MCP messages are unsupported"));
-        }
-        // Fail closed on server-to-client JSON-RPC requests (such as `sampling/createMessage`,
-        // `elicitation/create`, or `roots/list`) that MAST does not broker.
-        if value.get("method").is_some() && value.get("id").is_some() {
-            return Err(upstream(
-                "Unsupported upstream MCP server-to-client request",
-            ));
-        }
+        sanitize_upstream_rpc_message(&mut value, self.method_hint.as_deref(), self.reply_version)?;
         // Recognized by shape: a replayed response has no request here to match it to.
         if has_catalog(&value) {
             let rules = self.store.list_policy_rules(&grant.id).await?;
@@ -62,17 +56,35 @@ impl<S: Store + ?Sized + 'static> EventFilter<S> {
 
 impl<S: Store + ?Sized + 'static> McpGateway<S> {
     pub(super) fn event_filter(&self, access: &CallAccess) -> Arc<EventFilter<S>> {
+        self.event_filter_with(access, None, None)
+    }
+
+    pub(super) fn event_filter_with(
+        &self,
+        access: &CallAccess,
+        method_hint: Option<String>,
+        reply_version: Option<&'static str>,
+    ) -> Arc<EventFilter<S>> {
         Arc::new(EventFilter {
             store: self.store.clone(),
             keyring: self.keyring.clone(),
             access: access.clone(),
+            method_hint,
+            reply_version,
         })
     }
 
-    /// The body of a Streamable HTTP `GET`. It can replay any earlier response after a
-    /// `Last-Event-ID`, including catalogs that were filtered when first sent.
-    pub(super) fn filtered_events(&self, access: &CallAccess, response: Response) -> BodyStream {
-        let filter = self.event_filter(access);
+    /// The body of a Streamable HTTP `GET` or `POST` SSE response. It can replay or stream
+    /// responses, notifications, and keep-alive `ping`s while blocking unbrokered server-to-client
+    /// requests and `input_required` elicitation.
+    pub(super) fn filtered_events_with(
+        &self,
+        access: &CallAccess,
+        response: Response,
+        method_hint: Option<String>,
+        reply_version: Option<&'static str>,
+    ) -> BodyStream {
+        let filter = self.event_filter_with(access, method_hint, reply_version);
         Box::pin(
             sse::events(sse::response_stream(response)).then(move |event| {
                 let filter = filter.clone();

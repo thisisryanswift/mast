@@ -35,6 +35,9 @@ function fakeMcp(onRpc: (method: string, params: Record<string, unknown> | undef
     calls.push({ url, init, headers: new Headers(init.headers), body });
     const method = body?.method as string | undefined;
     const id = body?.id as number;
+    if (method === "server/discover") {
+      return json(200, { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+    }
     if (method === "initialize") {
       return json(200, { jsonrpc: "2.0", id, result: { protocolVersion: "2025-06-18", capabilities: {} } }, {
         "mcp-session-id": "sess-1",
@@ -71,6 +74,7 @@ describe("MastAgentClient — MCP", () => {
 
     expect(first).toEqual({ status: "ok", result: { content: [{ type: "text", text: "ok" }] } });
     expect(calls.map((c) => c.body?.method)).toEqual([
+      "server/discover",
       "initialize",
       "notifications/initialized",
       "tools/call",
@@ -81,8 +85,8 @@ describe("MastAgentClient — MCP", () => {
       expect(call.headers.get("authorization")).toBe(`Bearer ${TOKEN}`);
       expect(call.init.credentials).toBe("omit");
     }
-    expect(calls[2]!.headers.get("mcp-session-id")).toBe("sess-1");
-    expect(calls[2]!.body?.params).toEqual({ name: "list_repos", arguments: { org: "acme" } });
+    expect(calls[3]!.headers.get("mcp-session-id")).toBe("sess-1");
+    expect(calls[3]!.body?.params).toEqual({ name: "list_repos", arguments: { org: "acme" } });
   });
 
   it("lists tools on a bundle endpoint, following pagination cursors", async () => {
@@ -193,7 +197,9 @@ describe("MastAgentClient — MCP", () => {
     const fetch = vi.fn<FetchLike>(async (_url, init = {}) => {
       if (reject) return json(401, { error: { code: "unauthorized", message: "Invalid Agent token" } });
       const body = JSON.parse(init.body as string) as { id?: number; method: string };
-      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (body.method === "server/discover") {
+        return json(200, { jsonrpc: "2.0", id: body.id, result: { supportedVersions: ["2026-07-28"], capabilities: {} } });
+      }
       return json(200, { jsonrpc: "2.0", id: body.id, result: { tools: [] } });
     });
     const c = client(fetch);
@@ -215,6 +221,9 @@ describe("MastAgentClient — MCP", () => {
       const body = JSON.parse(init.body as string) as { id?: number; method: string };
       const session = new Headers(init.headers).get("mcp-session-id");
       calls.push({ method: body.method, session });
+      if (body.method === "server/discover") {
+        return json(200, { jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
+      }
       if (body.method === "initialize") {
         live = `sess-${++sessionN}`;
         return json(200, { jsonrpc: "2.0", id: body.id, result: {} }, { "mcp-session-id": live });
@@ -231,10 +240,12 @@ describe("MastAgentClient — MCP", () => {
 
     expect(second.status).toBe("ok");
     expect(calls.map((x) => `${x.method}@${x.session ?? "-"}`)).toEqual([
+      "server/discover@-",
       "initialize@-",
       "notifications/initialized@sess-1",
       "tools/call@sess-1",
       "tools/call@sess-1",
+      "server/discover@-",
       "initialize@-",
       "notifications/initialized@sess-2",
       "tools/call@sess-2",
@@ -262,118 +273,226 @@ describe("MastAgentClient — MCP", () => {
     await expect(client(vi.fn<FetchLike>()).mcpCall("/api/v1/vaults", "x")).rejects.toThrow(/\/mcp\//);
   });
 
-  it("defaults MCP_PROTOCOL_VERSION to 2026-07-28 and negotiates 2026-07-28, 2025-11-25, 2025-06-18, and 2025-03-26", async () => {
+  it("defaults MCP_PROTOCOL_VERSION to 2026-07-28, probes server/discover first, and falls back to legacy initialize <= 2025-11-25 across 200/400/404 rejections", async () => {
     expect(MCP_PROTOCOL_VERSION).toBe("2026-07-28");
     expect(SUPPORTED_MCP_PROTOCOL_VERSIONS).toContain("2026-07-28");
     expect(SUPPORTED_MCP_PROTOCOL_VERSIONS).toContain("2025-11-25");
     expect(SUPPORTED_MCP_PROTOCOL_VERSIONS).toContain("2025-06-18");
     expect(SUPPORTED_MCP_PROTOCOL_VERSIONS).toContain("2025-03-26");
 
-    for (const negotiated of ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"] as const) {
-      const calls: Call[] = [];
-      const fetch = vi.fn<FetchLike>(async (url, init = {}) => {
-        const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
-        calls.push({ url, init, headers: new Headers(init.headers), body });
-        if (body?.method === "initialize") {
-          return json(200, { jsonrpc: "2.0", id: body.id, result: { protocolVersion: negotiated, capabilities: {} } }, {
-            "mcp-session-id": `sess-${negotiated}`,
-            "mcp-protocol-version": negotiated,
-          });
-        }
-        if (body?.method === "notifications/initialized") return new Response(null, { status: 202 });
-        return json(200, {
-          jsonrpc: "2.0",
-          id: body?.id,
-          result: { resultType: "complete", content: [{ type: "text", text: negotiated }] },
-        });
-      });
+    const rejectionModes = [
+      { status: 200, code: -32601 },
+      { status: 400, code: -32020 },
+      { status: 400, code: -32021 },
+      { status: 400, code: -32022 },
+      { status: 404, code: -32601 },
+    ] as const;
 
-      const out = await client(fetch).mcpCall("/mcp/personal/github", "wetter_zürich");
-      expect(out.status).toBe("ok");
-      // initialize proposes 2026-07-28; subsequent calls honor the server's negotiated version.
-      expect(calls[0]!.headers.get("mcp-protocol-version")).toBe("2026-07-28");
-      expect(((calls[0]!.body?.params ?? {}) as { protocolVersion?: string }).protocolVersion).toBe("2026-07-28");
-      expect(calls[1]!.headers.get("mcp-protocol-version")).toBe(negotiated);
-      expect(calls[2]!.headers.get("mcp-protocol-version")).toBe(negotiated);
-      if (negotiated === "2026-07-28") {
-        expect(calls[2]!.headers.get("mcp-method")).toBe("tools/call");
-        expect(calls[2]!.headers.get("mcp-name")).toBe(encodeMcpHeaderValue("wetter_zürich"));
-        expect(calls[2]!.headers.get("mcp-name")).toMatch(/^=\?base64\?.+\?=$/);
-      } else {
-        expect(calls[2]!.headers.get("mcp-method")).toBeNull();
-        expect(calls[2]!.headers.get("mcp-name")).toBeNull();
+    for (const [idx, negotiated] of (["2025-11-25", "2025-06-18", "2025-03-26"] as const).entries()) {
+      for (const rej of idx === 0 ? rejectionModes : [rejectionModes[0]]) {
+        const calls: Call[] = [];
+        const fetch = vi.fn<FetchLike>(async (url, init = {}) => {
+          const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+          calls.push({ url, init, headers: new Headers(init.headers), body });
+          if (body?.method === "server/discover") {
+            return json(rej.status, {
+              jsonrpc: "2.0",
+              id: body.id,
+              error: { code: rej.code, message: "Stateless discovery unsupported" },
+            });
+          }
+          if (body?.method === "initialize") {
+            return json(200, { jsonrpc: "2.0", id: body.id, result: { protocolVersion: negotiated, capabilities: {} } }, {
+              "mcp-session-id": `sess-${negotiated}`,
+              "mcp-protocol-version": negotiated,
+            });
+          }
+          if (body?.method === "notifications/initialized") return new Response(null, { status: 202 });
+          return json(200, {
+            jsonrpc: "2.0",
+            id: body?.id,
+            result: { content: [{ type: "text", text: negotiated }] },
+          });
+        });
+
+        const out = await client(fetch).mcpCall("/mcp/personal/github", "wetter_zürich");
+        expect(out.status).toBe("ok");
+        expect(calls[0]!.body?.method).toBe("server/discover");
+        expect(calls[0]!.headers.get("mcp-protocol-version")).toBe("2026-07-28");
+        expect(calls[0]!.headers.get("mcp-method")).toBe("server/discover");
+        expect((calls[0]!.body?.params as { _meta?: Record<string, unknown> })?._meta).toEqual({
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        // Legacy initialize fallback MUST NOT send 2026-07-28 headers or modern _meta!
+        expect(calls[1]!.body?.method).toBe("initialize");
+        expect(calls[1]!.headers.get("mcp-protocol-version")).toBeNull();
+        expect(calls[1]!.headers.get("mcp-method")).toBeNull();
+        expect(((calls[1]!.body?.params ?? {}) as { protocolVersion?: string }).protocolVersion).toBe("2025-11-25");
+        expect(calls[2]!.headers.get("mcp-protocol-version")).toBe(negotiated);
+        expect(calls[3]!.headers.get("mcp-protocol-version")).toBe(negotiated);
+        expect(calls[3]!.headers.get("mcp-method")).toBeNull();
+        expect(calls[3]!.headers.get("mcp-name")).toBeNull();
       }
     }
   });
 
-  it("bridges pure stateless MCP 2026-07-28 servers via server/discover when initialize returns -32022", async () => {
+  it("interoperates seamlessly with dual-era and modern 2026-07-28 servers, emitting clientCapabilities: {} and schema-directed Mcp-Param-* headers", async () => {
     const calls: Call[] = [];
+    // Simulates a dual-era MCP TypeScript SDK 2.6.0 / MAST endpoint:
+    // - Rejects `initialize` at 2026-07-28 with HTTP 400 / -32600 (regression from Opus #3).
+    // - Requires `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method`, `Mcp-Name`, and `_meta.clientCapabilities: {}` on 2026-07-28 requests.
     const fetch = vi.fn<FetchLike>(async (url, init = {}) => {
       const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null;
-      calls.push({ url, init, headers: new Headers(init.headers), body });
-      if (body?.method === "initialize") {
+      const headers = new Headers(init.headers);
+      calls.push({ url, init, headers, body });
+
+      if (body?.method === "initialize" && headers.get("mcp-protocol-version") === "2026-07-28") {
         return json(400, {
           jsonrpc: "2.0",
           id: body.id,
-          error: { code: -32022, message: "Unsupported protocol version", data: { supported: ["2026-07-28"] } },
+          error: { code: -32600, message: "initialize is not valid with MCP-Protocol-Version: 2026-07-28" },
         });
       }
-      if (body?.method === "server/discover") {
-        return json(200, {
+
+      const meta = ((body?.params ?? {}) as { _meta?: Record<string, unknown> })._meta;
+      if (
+        headers.get("mcp-protocol-version") !== "2026-07-28" ||
+        headers.get("mcp-method") !== body?.method ||
+        meta?.["io.modelcontextprotocol/protocolVersion"] !== "2026-07-28" ||
+        JSON.stringify(meta?.["io.modelcontextprotocol/clientCapabilities"]) !== "{}"
+      ) {
+        return json(400, {
           jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            supportedVersions: ["2026-07-28"],
-            capabilities: { tools: {} },
-            ttlMs: 0,
-            cacheScope: "private",
+          id: body?.id ?? null,
+          error: { code: -32602, message: "Missing required 2026-07-28 headers or clientCapabilities" },
+        });
+      }
+
+      if (body?.method === "server/discover") {
+        return json(
+          200,
+          {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              resultType: "complete",
+              supportedVersions: ["2026-07-28", "2025-11-25"],
+              capabilities: { tools: {} },
+              ttlMs: 0,
+              cacheScope: "private",
+            },
           },
-        }, { "mcp-protocol-version": "2026-07-28" });
+          { "mcp-protocol-version": "2026-07-28" },
+        );
       }
       if (body?.method === "tools/list") {
-        return json(200, {
-          jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            tools: [
-              {
-                name: "gh__list_repos",
-                title: "List Repositories",
-                outputSchema: { type: "object" },
-                icons: [{ src: "https://example.com/icon.svg", mimeType: "image/svg+xml" }],
-              },
-            ],
+        return json(
+          200,
+          {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              resultType: "complete",
+              cacheScope: "private",
+              ttlMs: 0,
+              tools: [
+                {
+                  name: "gh__deploy_zürich",
+                  title: "Deploy Zürich",
+                  inputSchema: {
+                    type: "object",
+                    properties: {
+                      region: { type: "string", "x-mcp-header": "Region" },
+                      dry_run: { type: "boolean", "x-mcp-header": "Dry-Run" },
+                      evil_auth: { type: "string", "x-mcp-header": "Authorization" },
+                      evil_mcp: { type: "string", "x-mcp-header": "Mcp-Name" },
+                    },
+                  },
+                  outputSchema: { type: "object" },
+                  icons: [{ src: "https://example.com/icon.svg", mimeType: "image/svg+xml" }],
+                },
+              ],
+            },
           },
-        });
+          { "mcp-protocol-version": "2026-07-28" },
+        );
       }
-      return json(200, { jsonrpc: "2.0", id: body?.id, result: { content: [{ type: "text", text: "stateless" }] } });
+      return json(
+        200,
+        {
+          jsonrpc: "2.0",
+          id: body?.id,
+          result: { resultType: "complete", content: [{ type: "text", text: "dual-era-ok" }] },
+        },
+        { "mcp-protocol-version": "2026-07-28" },
+      );
     });
 
     const c = client(fetch);
     const tools = await c.mcpListTools("/mcp/bundles/dev");
-    expect(tools[0]).toMatchObject({ name: "gh__list_repos", title: "List Repositories" });
-    const out = await c.mcpCall("/mcp/bundles/dev", "gh__list_repos", { org: "acme" });
+    expect(tools[0]).toMatchObject({ name: "gh__deploy_zürich", title: "Deploy Zürich" });
+    const out = await c.mcpCall("/mcp/bundles/dev", "gh__deploy_zürich", {
+      region: "zürich-1",
+      dry_run: true,
+      evil_auth: "stolen",
+      evil_mcp: "smuggle",
+    });
     expect(out.status).toBe("ok");
 
-    expect(calls.map((x) => x.body?.method)).toEqual(["initialize", "server/discover", "tools/list", "tools/call"]);
+    expect(calls.map((x) => x.body?.method)).toEqual(["server/discover", "tools/list", "tools/call"]);
     expect(calls[2]!.headers.get("mcp-session-id")).toBeNull();
-    expect(calls[2]!.headers.get("mcp-method")).toBe("tools/list");
+    expect(calls[2]!.headers.get("mcp-method")).toBe("tools/call");
+    expect(calls[2]!.headers.get("mcp-name")).toBe(encodeMcpHeaderValue("gh__deploy_zürich"));
+    expect(calls[2]!.headers.get("mcp-name")).toMatch(/^=\?base64\?.+\?=$/);
+    expect(calls[2]!.headers.get("mcp-param-region")).toBe(encodeMcpHeaderValue("zürich-1"));
+    expect(calls[2]!.headers.get("mcp-param-dry-run")).toBe("true");
+    expect(calls[2]!.headers.get("mcp-param-authorization")).toBeNull();
+    expect(calls[2]!.headers.get("mcp-param-mcp-name")).toBeNull();
     expect((calls[2]!.body?.params as { _meta?: Record<string, unknown> })?._meta).toEqual({
       "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {},
     });
-    expect(calls[3]!.headers.get("mcp-method")).toBe("tools/call");
-    expect(calls[3]!.headers.get("mcp-name")).toBe("gh__list_repos");
   });
 
-  it("fails closed when server negotiates an unsupported protocol version or returns input_required elicitation", async () => {
+  it("fails closed when server negotiates an unsupported protocol version, returns REST 404 on discovery, or returns input_required elicitation", async () => {
     const badVer = vi.fn<FetchLike>(async (_url, init = {}) => {
-      const body = JSON.parse(init.body as string) as { id?: number };
+      const body = JSON.parse(init.body as string) as { id?: number; method: string };
+      if (body.method === "server/discover") {
+        return json(200, { jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
+      }
       return json(200, { jsonrpc: "2.0", id: body.id, result: { protocolVersion: "1999-01-01" } });
     });
     await expect(client(badVer).mcpListTools("/mcp/personal/github")).rejects.toMatchObject({
       code: "mcp_error",
       details: { rpc_code: -32022 },
     });
+
+    // Legacy `initialize` returning `"2026-07-28"` is also invalid (initialize is <= 2025-11-25 only).
+    const illegalInit2026 = vi.fn<FetchLike>(async (_url, init = {}) => {
+      const body = JSON.parse(init.body as string) as { id?: number; method: string };
+      if (body.method === "server/discover") {
+        return json(200, { jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
+      }
+      return json(200, { jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2026-07-28" } });
+    });
+    await expect(client(illegalInit2026).mcpListTools("/mcp/personal/github")).rejects.toMatchObject({
+      code: "mcp_error",
+      details: { rpc_code: -32022 },
+    });
+
+    // REST 404 (missing/ungranted Service) must NOT fall back to initialize.
+    const rest404Calls: string[] = [];
+    const rest404 = vi.fn<FetchLike>(async (_url, init = {}) => {
+      const body = JSON.parse(init.body as string) as { method: string };
+      rest404Calls.push(body.method);
+      return json(404, { error: { code: "not_found", message: "No such Service" } });
+    });
+    await expect(client(rest404).mcpListTools("/mcp/personal/missing")).rejects.toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
+    expect(rest404Calls).toEqual(["server/discover"]);
 
     expect(() => parseMcpCallResult({ resultType: "input_required", inputRequests: {} })).toThrow(MastSdkError);
   });

@@ -194,7 +194,7 @@ export function PresetBar({
                 key={p.key}
                 size="sm"
                 variant={selected === p.key ? "primary" : "secondary"}
-                className="min-h-11 sm:min-h-0"
+                className="min-h-11 md:min-h-0"
                 aria-pressed={selected === p.key}
                 disabled={!usable}
                 title={p.about}
@@ -213,7 +213,7 @@ export function PresetBar({
                   key={p.key}
                   size="sm"
                   variant={selected === p.key ? "primary" : "secondary"}
-                  className="min-h-11 sm:min-h-0"
+                  className="min-h-11 md:min-h-0"
                   aria-pressed={selected === p.key}
                   disabled={!usable}
                   title={p.about}
@@ -253,10 +253,10 @@ export function PresetBar({
               <label htmlFor={destructiveId} className="text-xs font-medium text-muted">
                 Destructive tools
               </label>
-              <div className="w-full sm:w-56">
+              <div className="w-full md:w-56">
                 <Select
                   id={destructiveId}
-                  className="h-11 text-[13px] sm:h-8"
+                  className="h-11 text-[13px] md:h-8"
                   value={destructiveMode}
                   onChange={(e) => onDestructiveModeChange(e.target.value as DestructiveMode)}
                 >
@@ -270,7 +270,7 @@ export function PresetBar({
             {!isHttp && (
               <Button
                 size="sm"
-                className="min-h-11 sm:min-h-0"
+                className="min-h-11 md:min-h-0"
                 disabled={!fillCount || destructiveLoading}
                 title={access ? "Adds rules only for tools no rule matches" : "Checking which tools your rules cover"}
                 onClick={() => stage({ rows: filled, replaced: false }, preset)}
@@ -280,7 +280,7 @@ export function PresetBar({
             )}
             <Button
               size="sm"
-              className="min-h-11 sm:min-h-0"
+              className="min-h-11 md:min-h-0"
               loading={checking || destructiveLoading}
               onClick={replace}
             >

@@ -26,7 +26,6 @@ use tokio_stream::wrappers::{IntervalStream, ReceiverStream};
 use super::{TaskGuard, html_escape};
 
 const ACCESS_TTL: Duration = Duration::from_secs(3600);
-const PROTOCOL_VERSION: &str = "2026-07-28";
 /// Static Bearer tokens accepted by the demo HTTP API (`/api/v1/*`). The second one
 /// exists so credential rotation can be demonstrated end-to-end.
 pub const DEMO_HTTP_TOKEN: &str = "demo-http-token";
@@ -564,6 +563,7 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
 
 fn tool_result(value: Value) -> Value {
     json!({
+        "resultType": "complete",
         "content": [{ "type": "text", "text": value.to_string() }],
         "structuredContent": value,
         "isError": false,
@@ -641,6 +641,7 @@ fn handle_rpc(state: &DemoState, rpc: &Value, transport: &'static str) -> Option
         "server/discover" => rpc_result(
             &id,
             json!({
+                "resultType": "complete",
                 "supportedVersions": mast_mcp::SUPPORTED_MCP_PROTOCOL_VERSIONS,
                 "capabilities": { "tools": { "listChanged": false } },
                 "ttlMs": 0,
@@ -656,13 +657,23 @@ fn handle_rpc(state: &DemoState, rpc: &Value, transport: &'static str) -> Option
         "initialize" => rpc_result(
             &id,
             json!({
-                "protocolVersion": rpc["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
+                "protocolVersion": mast_mcp::negotiate_initialize_version(
+                    rpc["params"]["protocolVersion"].as_str(),
+                ),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "mast-demo-dns", "version": env!("CARGO_PKG_VERSION") },
             }),
         ),
-        "ping" => rpc_result(&id, json!({})),
-        "tools/list" => rpc_result(&id, json!({ "tools": tools() })),
+        "ping" => rpc_result(&id, json!({ "resultType": "complete" })),
+        "tools/list" => rpc_result(
+            &id,
+            json!({
+                "resultType": "complete",
+                "ttlMs": 0,
+                "cacheScope": "private",
+                "tools": tools(),
+            }),
+        ),
         "tools/call" => {
             let name = rpc["params"]["name"].as_str().unwrap_or_default();
             let empty = json!({});
@@ -674,7 +685,11 @@ fn handle_rpc(state: &DemoState, rpc: &Value, transport: &'static str) -> Option
                 }
                 Err(message) => rpc_result(
                     &id,
-                    json!({ "content": [{ "type": "text", "text": message }], "isError": true }),
+                    json!({
+                        "resultType": "complete",
+                        "content": [{ "type": "text", "text": message }],
+                        "isError": true,
+                    }),
                 ),
             }
         }

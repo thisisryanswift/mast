@@ -9,10 +9,13 @@ use mast_policy::{filter_tools_for_grant, is_reserved_tool_name};
 use mast_store::Store;
 use serde_json::{Value, json};
 
-use crate::gateway::{McpGateway, McpHttpRequest, McpHttpResponse, Rpc, parse_request};
+use crate::gateway::{
+    McpGateway, McpHttpRequest, McpHttpResponse, Rpc, cached_tools, parse_request,
+};
 use crate::protocol::{
-    LATEST_MCP_PROTOCOL_VERSION, discover_result, negotiate_initialize_version,
-    sanitize_downstream_request, set_protocol_header, validate_post_protocol,
+    LATEST_MCP_PROTOCOL_VERSION, discover_result, finalize_local_rpc_response,
+    method_not_allowed_response, negotiate_initialize_version, sanitize_downstream_request,
+    set_protocol_header, validate_incoming_mcp_param_headers, validate_post_protocol,
 };
 
 const TOOL_SEPARATOR: &str = "__";
@@ -63,15 +66,19 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
         if agent.id != req.agent.id {
             return Err(MastError::Unauthorized("Valid Agent token required".into()));
         }
+        let services = self.granted_services(&req).await?;
         if req.method != Method::POST {
-            return Err(MastError::Validation(
-                "Unsupported MCP Bundle HTTP method".into(),
+            if services.is_empty() {
+                return Err(MastError::Forbidden("No active Grant in Bundle".into()));
+            }
+            return Ok(method_not_allowed_response(
+                "POST",
+                "MCP Bundles support POST only",
             ));
         }
         let mut value = parse_request(&req.body)?;
-        let services = {
+        {
             let rpc = Rpc::parse(&value)?;
-            let services = self.granted_services(&req).await?;
             if services.is_empty() {
                 if rpc.method == "tools/call" {
                     self.store
@@ -87,8 +94,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                 }
                 return Err(MastError::Forbidden("No active Grant in Bundle".into()));
             }
-            services
-        };
+        }
         let effective_ver = {
             let rpc = Rpc::parse(&value)?;
             match validate_post_protocol(&req.headers, &rpc) {
@@ -146,9 +152,9 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                         services
                             .into_iter()
                             .find(|entry| entry.prefix == prefix)
-                            .map(|entry| (entry.service.id, name.to_owned()))
+                            .map(|entry| (entry.service, name.to_owned()))
                     });
-                let Some((service_id, tool_name)) = target else {
+                let Some((service, tool_name)) = target else {
                     let reason = "Bundle tool not found";
                     self.store
                         .append_audit_event(
@@ -164,22 +170,42 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
                         "mast_error": "bundle_tool_not_found",
                         "reason": reason,
                     }));
+                    finalize_local_rpc_response(&mut refusal, rpc.method, effective_ver);
                     if let Some(ver) = effective_ver {
                         set_protocol_header(&mut refusal.headers, ver);
                     }
                     return Ok(refusal);
                 };
+                {
+                    let cached_schema = cached_tools(&service).ok().and_then(|tools| {
+                        tools
+                            .into_iter()
+                            .find(|t| t.name == tool_name)
+                            .and_then(|t| t.input_schema)
+                    });
+                    if let Err(response) = validate_incoming_mcp_param_headers(
+                        &req.headers,
+                        cached_schema.as_ref(),
+                        &rpc,
+                    ) {
+                        return Ok(response);
+                    }
+                }
                 value["params"]["name"] = Value::String(tool_name);
-                self.gateway
-                    .handle_pooled_post(McpHttpRequest {
-                        method: req.method,
-                        service_id,
-                        endpoint_path: format!("/mcp/bundles/{}", req.bundle.slug),
-                        headers: req.headers,
-                        body: value.to_string().into(),
-                        now_ms: req.now_ms,
-                    })
-                    .await?
+                return self
+                    .gateway
+                    .handle_pooled_post(
+                        McpHttpRequest {
+                            method: req.method,
+                            service_id: service.id,
+                            endpoint_path: format!("/mcp/bundles/{}", req.bundle.slug),
+                            headers: req.headers,
+                            body: value.to_string().into(),
+                            now_ms: req.now_ms,
+                        },
+                        effective_ver,
+                    )
+                    .await;
             }
             // Clients probe these eagerly on connect. Bundles expose no resources or
             // prompts, so answer with empty catalogs rather than an error.
@@ -193,6 +219,7 @@ impl<S: Store + ?Sized + 'static> BundleGateway<S> {
             "ping" | "notifications/initialized" => rpc.respond(json!({})),
             _ => unreachable!("validated MCP method"),
         };
+        finalize_local_rpc_response(&mut response, rpc.method, effective_ver);
         if response.status.is_success()
             && let Some(ver) = effective_ver
         {

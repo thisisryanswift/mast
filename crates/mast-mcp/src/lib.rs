@@ -17,9 +17,11 @@ pub use gateway::*;
 pub use jit_hook::*;
 pub use oauth::*;
 pub use protocol::{
-    ERR_HEADER_MISMATCH, ERR_UNSUPPORTED_PROTOCOL_VERSION, LATEST_HANDSHAKE_PROTOCOL_VERSION,
-    LATEST_MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS, decode_mcp_name, encode_mcp_name,
-    negotiate_initialize_version, supported_version,
+    ERR_HEADER_MISMATCH, ERR_MISSING_REQUIRED_CAPABILITY, ERR_UNSUPPORTED_PROTOCOL_VERSION,
+    LATEST_HANDSHAKE_PROTOCOL_VERSION, LATEST_MCP_PROTOCOL_VERSION,
+    SUPPORTED_HANDSHAKE_PROTOCOL_VERSIONS, SUPPORTED_MCP_PROTOCOL_VERSIONS, decode_mcp_name,
+    derive_mcp_param_headers, encode_mcp_name, is_safe_mcp_param_suffix,
+    negotiate_initialize_version, supported_handshake_version, supported_version,
 };
 pub use scopes::{
     MAX_SCOPE_BYTES, MAX_SCOPE_PARAMETER_BYTES, MAX_SCOPES, split_scopes, static_client_scopes,

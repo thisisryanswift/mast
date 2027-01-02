@@ -13,16 +13,17 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::access::{CallAccess, require_service, require_unchanged};
-use super::catalog::filter_catalogs;
+use super::catalog::{cached_tools, filter_catalogs, has_catalog};
 use super::policy::Inspection;
 use super::rpc::Rpc;
 use super::sessions::{SESSION_HEADER, response_session};
 use super::{McpGateway, McpHttpRequest, McpHttpResponse, McpResponseBody};
 use crate::endpoint::{send_error, service_egress_policy, upstream, upstream_auth};
 use crate::protocol::{
-    ERR_UNSUPPORTED_PROTOCOL_VERSION, LATEST_HANDSHAKE_PROTOCOL_VERSION,
-    LATEST_MCP_PROTOCOL_VERSION, METHOD_HEADER, NAME_HEADER, adapt_body_for_upstream_version,
-    encode_mcp_name, expected_target_name, server_discover_request, supported_version,
+    LATEST_HANDSHAKE_PROTOCOL_VERSION, LATEST_MCP_PROTOCOL_VERSION, METHOD_HEADER, NAME_HEADER,
+    adapt_body_for_upstream_version, derive_mcp_param_headers, encode_mcp_name,
+    expected_target_name, is_stateless_rejection_code, sanitize_upstream_rpc_message,
+    server_discover_request, supported_handshake_version, supported_version,
 };
 use crate::sse::{self, BodyStream};
 use crate::static_secret;
@@ -166,31 +167,33 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
         let mut req = internal_request(caller.service(), Method::POST, now);
         req.body = initialize_request().to_string().into();
         let response = self.send(&req, caller, transport, auth).await?;
-        if response.status() == StatusCode::BAD_REQUEST {
+        let status = response.status();
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
             if is_stateless_rejection(response).await {
                 return self.discover_handshake(caller, transport, auth, now).await;
             }
-            return Ok(Handshake::Refused(StatusCode::BAD_REQUEST));
+            return Ok(Handshake::Refused(status));
         }
-        if !response.status().is_success() {
-            return Ok(Handshake::Refused(response.status()));
+        if !status.is_success() {
+            return Ok(Handshake::Refused(status));
         }
         let upstream_id = response_session(&response)?;
         let initialized =
             tokio::time::timeout(RPC_TIMEOUT, sse::matching_result(response, &json!(1)))
                 .await
                 .map_err(|_| sse::stream_error())??;
-        if matches!(
-            initialized["error"]["code"].as_i64(),
-            Some(ERR_UNSUPPORTED_PROTOCOL_VERSION | -32601)
-        ) {
+        if initialized["error"]["code"]
+            .as_i64()
+            .is_some_and(is_stateless_rejection_code)
+        {
             return self.discover_handshake(caller, transport, auth, now).await;
         }
-        let protocol = initialized["result"]["protocolVersion"]
+        let raw_protocol = initialized["result"]["protocolVersion"]
             .as_str()
             .ok_or_else(|| upstream("Upstream MCP initialization failed"))?;
-        let protocol = HeaderValue::from_str(protocol)
-            .map_err(|_| upstream("Invalid upstream MCP protocol version"))?;
+        let valid_protocol = supported_handshake_version(raw_protocol)
+            .ok_or_else(|| upstream("Unsupported upstream MCP protocol version"))?;
+        let protocol = HeaderValue::from_static(valid_protocol);
         req.headers.insert(PROTOCOL_HEADER, protocol.clone());
         req.body = initialized_notification().to_string().into();
         let session_transport = Transport {
@@ -368,6 +371,18 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 }
                 if let Some(target) = expected_target_name(&parsed, method) {
                     request = request.header(NAME_HEADER, encode_mcp_name(target));
+                    if method == "tools/call"
+                        && let Some(args) = parsed.get("params").and_then(|p| p.get("arguments"))
+                        && let Ok(tools) = cached_tools(service)
+                        && let Some(schema) = tools
+                            .iter()
+                            .find(|t| t.name == target)
+                            .and_then(|t| t.input_schema.as_ref())
+                    {
+                        for (hdr_name, hdr_val) in derive_mcp_param_headers(schema, args) {
+                            request = request.header(hdr_name, hdr_val);
+                        }
+                    }
                 }
             }
             request = request.header(CONTENT_TYPE, "application/json").body(body);
@@ -381,6 +396,62 @@ impl<S: Store + ?Sized + 'static> McpGateway<S> {
                 .map_err(|_| sse::stream_error())?
         };
         response.map_err(|error| send_error(&error, "Upstream MCP request failed"))
+    }
+
+    /// Sanitizes an upstream `POST` response (JSON or `text/event-stream`) before delivering it to
+    /// an Agent: blocks `resultType: "input_required"` and unbrokered server-to-client requests,
+    /// exempts `ping` keep-alives, filters catalogs, and stamps `2026-07-28` result metadata.
+    pub(super) async fn sanitize_post_response(
+        &self,
+        access: &CallAccess,
+        response: Response,
+        mut headers: HeaderMap,
+        rpc: &Rpc<'_>,
+        reply_version: Option<&'static str>,
+        now_ms: i64,
+    ) -> MastResult<McpHttpResponse> {
+        let status = response.status();
+        if !status.is_success() {
+            return Ok(proxy_response(response, headers));
+        }
+        if sse::is_sse(response.headers()) {
+            return Ok(McpHttpResponse {
+                status,
+                headers,
+                body: McpResponseBody::Stream(self.filtered_events_with(
+                    access,
+                    response,
+                    Some(rpc.method.to_owned()),
+                    reply_version,
+                )),
+            });
+        }
+        let bytes = tokio::time::timeout(RPC_TIMEOUT, sse::bounded_bytes(response))
+            .await
+            .map_err(|_| sse::stream_error())??;
+        if rpc.id.is_none()
+            || matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT)
+            || bytes.iter().all(u8::is_ascii_whitespace)
+        {
+            return Ok(McpHttpResponse {
+                status,
+                headers,
+                body: McpResponseBody::Bytes(bytes.into()),
+            });
+        }
+        let mut value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| upstream("Invalid upstream JSON-RPC response"))?;
+        sanitize_upstream_rpc_message(&mut value, Some(rpc.method), reply_version)?;
+        if has_catalog(&value) {
+            let rules = self.store.list_policy_rules(&access.grant.id).await?;
+            filter_catalogs(&mut value, Some(&access.grant), &rules, now_ms)?;
+        }
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        Ok(McpHttpResponse {
+            status,
+            headers,
+            body: McpResponseBody::Bytes(value.to_string().into()),
+        })
     }
 }
 
@@ -503,16 +574,15 @@ pub(super) fn internal_request(service: &Service, method: Method, now_ms: i64) -
 }
 
 pub(super) async fn is_stateless_rejection(response: Response) -> bool {
-    let Ok(Ok(bytes)) = tokio::time::timeout(RPC_TIMEOUT, response.bytes()).await else {
+    let Ok(Ok(bytes)) =
+        tokio::time::timeout(RPC_TIMEOUT, sse::bounded_bytes_capped(response, 64 * 1024)).await
+    else {
         return false;
     };
-    if bytes.len() > 64 * 1024 {
-        return false;
-    }
     serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|v| v["error"]["code"].as_i64())
-        .is_some_and(|code| matches!(code, ERR_UNSUPPORTED_PROTOCOL_VERSION | -32601))
+        .is_some_and(is_stateless_rejection_code)
 }
 
 pub(super) fn initialize_request() -> Value {

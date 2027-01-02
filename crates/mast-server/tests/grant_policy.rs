@@ -1652,3 +1652,76 @@ async fn curated_presets_and_destructive_mode_enforce_fail_closed_defaults() {
         assert_eq!(err["error"]["code"], "validation_error", "{bad_query}");
     }
 }
+
+#[tokio::test]
+async fn mcp_router_returns_405_on_stateless_service_get_delete_and_bundle_get_delete() {
+    let mut h = Harness::start().await;
+    let (_, vault) = h.setup_admin().await;
+    let service = h
+        .mcp_service(&vault, "tools", json!([{"name": "read"}]))
+        .await;
+    let (agent, token) = h.agent_with_token("bot").await;
+    let (_, ungranted_token) = h.agent_with_token("ungranted-bot").await;
+    h.grant(
+        &agent,
+        &service,
+        json!([{"capability": "read", "effect": "allow"}]),
+    )
+    .await;
+    h.post(
+        "/bundles",
+        json!({
+            "slug": "ops-bundle",
+            "display_name": "Ops Bundle",
+            "services": [{"service_id": service, "tool_prefix": "t"}]
+        }),
+    )
+    .await
+    .expect_status(StatusCode::CREATED);
+
+    // Stateless 2026-07-28 GET and DELETE (without session) on single-Service route -> 405 Method Not Allowed.
+    for method in [Method::GET, Method::DELETE] {
+        let reply = Reply::read(
+            respond(
+                h.agent_request(method.clone(), "/mcp/personal/tools", &token)
+                    .header("MCP-Protocol-Version", "2026-07-28"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "service {method}"
+        );
+        assert_eq!(reply.headers["allow"], "POST");
+    }
+    // Legacy DELETE without 2026-07-28 header and without session -> 404 Not Found.
+    let legacy_del = h
+        .as_agent(Method::DELETE, "/mcp/personal/tools", &token, None)
+        .await;
+    assert_eq!(legacy_del.status, StatusCode::NOT_FOUND);
+
+    // Bundle GET and DELETE -> 405 Method Not Allowed (for both `/mcp/bundles/:slug` and `/mcp/u/:user/bundles/:slug`),
+    // while unauthenticated / ungranted Bundle GET/DELETE fail closed with 401 / 403 first.
+    for path in ["/mcp/bundles/ops-bundle", "/mcp/u/alice/bundles/ops-bundle"] {
+        for method in [Method::GET, Method::DELETE] {
+            let unauth =
+                Reply::read(respond(h.client.request(method.clone(), h.url(path))).await).await;
+            assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+
+            let ungranted = h
+                .as_agent(method.clone(), path, &ungranted_token, None)
+                .await;
+            assert_eq!(ungranted.status, StatusCode::FORBIDDEN);
+
+            let reply = h.as_agent(method.clone(), path, &token, None).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "bundle {method} {path}"
+            );
+            assert_eq!(reply.headers["allow"], "POST");
+        }
+    }
+}

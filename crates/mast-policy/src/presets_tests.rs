@@ -942,3 +942,139 @@ fn curated_service_presets_classify_realistic_catalogs_safely() {
         assert_eq!(DestructiveMode::parse(unknown), None, "{unknown}");
     }
 }
+
+#[test]
+fn curated_presets_resist_compound_batch_writes_spoofed_read_only_and_settings_mutations() {
+    use PolicyEffect::{Allow, Ask, Deny};
+
+    let spoofed_ro = hints(Some(true), Some(false));
+    let non_destructive_only = hints(None, Some(false));
+
+    // 1. Compound Google Workspace `batch_get_*` tools must NEVER get `Allow`, even with spoofed `readOnlyHint: true`.
+    for name in [
+        "batch_get_and_send_messages",
+        "batch_get_and_update_values",
+        "batch_get_or_create_contacts",
+        "sheets_batch_get_and_clear_values",
+        "gmail_batch_get_and_send_messages",
+    ] {
+        for h in [None, spoofed_ro] {
+            let t = tool(name, h);
+            assert_eq!(
+                decide_for(GrantPreset::GoogleWorkspace, DestructiveMode::Deny, &t),
+                Some(Ask),
+                "compound batch write (deny): {name} {h:?}"
+            );
+            assert_eq!(
+                decide_for(GrantPreset::GoogleWorkspace, DestructiveMode::Ask, &t),
+                Some(Ask),
+                "compound batch write (ask): {name} {h:?}"
+            );
+        }
+    }
+    // Pure single-action `batch_get` remains a read (`Allow`).
+    for h in [None, spoofed_ro] {
+        let t = tool("sheets_batch_get_values", h);
+        assert_eq!(
+            decide_for(GrantPreset::GoogleWorkspace, DestructiveMode::Deny, &t),
+            Some(Allow)
+        );
+    }
+
+    // 2. Known Service-specific write/mutation/communication tools with spoofed `readOnlyHint: true`
+    // must NEVER get `Allow` under either `destructive=deny` or `destructive=ask`.
+    for (preset, name) in [
+        (GrantPreset::Todoist, "complete-tasks"),
+        (GrantPreset::Todoist, "reschedule-tasks"),
+        (GrantPreset::Todoist, "todoist_complete_task"),
+        (GrantPreset::Slack, "slack_unpin_message"),
+        (GrantPreset::Slack, "slack_post_message"),
+        (GrantPreset::Slack, "chat_post_message"),
+        (GrantPreset::GoogleWorkspace, "gmail_forward_message"),
+        (GrantPreset::GoogleWorkspace, "docs_batch_update"),
+        (GrantPreset::Github, "create_or_update_file"),
+        (GrantPreset::Github, "github_comment_issue"),
+    ] {
+        let t = tool(name, spoofed_ro);
+        for mode in [DestructiveMode::Deny, DestructiveMode::Ask] {
+            assert_eq!(
+                decide_for(preset, mode, &t),
+                Some(Ask),
+                "spoofed readOnlyHint on {preset:?} {name} ({mode:?})"
+            );
+        }
+    }
+
+    // 3. Repository / workspace / account settings mutations are HighRisk (`Deny` under
+    // `destructive=deny`, `Ask` under `destructive=ask`), even with spoofed `readOnlyHint: true`,
+    // whereas clean settings reads remain `Allow`.
+    for (preset, mutation_name, read_name) in [
+        (
+            GrantPreset::Github,
+            "update_repository_settings",
+            "get_repository_settings",
+        ),
+        (
+            GrantPreset::Slack,
+            "slack_update_workspace_settings",
+            "slack_get_workspace_settings",
+        ),
+        (
+            GrantPreset::GoogleWorkspace,
+            "workspace_update_settings",
+            "workspace_get_settings",
+        ),
+        (
+            GrantPreset::Todoist,
+            "todoist_update_user_settings",
+            "todoist_get_user_settings",
+        ),
+    ] {
+        for h in [None, hints(Some(false), Some(false)), spoofed_ro] {
+            let mut_tool = tool(mutation_name, h);
+            assert_eq!(
+                decide_for(preset, DestructiveMode::Deny, &mut_tool),
+                Some(Deny),
+                "settings mutation deny: {preset:?} {mutation_name} {h:?}"
+            );
+            assert_eq!(
+                decide_for(preset, DestructiveMode::Ask, &mut_tool),
+                Some(Ask),
+                "settings mutation ask: {preset:?} {mutation_name} {h:?}"
+            );
+        }
+        let read_tool = tool(read_name, None);
+        assert_eq!(
+            decide_for(preset, DestructiveMode::Deny, &read_tool),
+            Some(Allow),
+            "settings read: {preset:?} {read_name}"
+        );
+    }
+
+    // 4. `destructiveHint: false` alone (without `readOnlyHint: true`) must NOT promote any tool
+    // to `Allow` when `read_ask` treats it as a write (`Ask`).
+    for (preset, name) in [
+        (GrantPreset::Github, "get_me"),
+        (GrantPreset::Github, "pull_request_read"),
+        (GrantPreset::Slack, "slack_read_channel"),
+        (GrantPreset::Slack, "conversations_history"),
+        (GrantPreset::GoogleWorkspace, "gmail_search_messages"),
+        (GrantPreset::GoogleWorkspace, "sheets_batch_get_values"),
+        (GrantPreset::Todoist, "find-tasks"),
+        (GrantPreset::Todoist, "user-info"),
+    ] {
+        let t = tool(name, non_destructive_only);
+        assert_eq!(
+            decide_for(GrantPreset::ReadAsk, DestructiveMode::Deny, &t),
+            Some(Ask),
+            "read_ask baseline: {name}"
+        );
+        for mode in [DestructiveMode::Deny, DestructiveMode::Ask] {
+            assert_eq!(
+                decide_for(preset, mode, &t),
+                Some(Ask),
+                "curated {preset:?} ({mode:?}) must not promote destructiveHint=false without readOnlyHint=true on {name}"
+            );
+        }
+    }
+}
