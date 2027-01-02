@@ -6,7 +6,7 @@
 **Vocabulary:** See [`GLOSSARY.md`](../GLOSSARY.md)\
 **Decision Records:** [`docs/adr/0001`–`0006`](./adr/)
 
-This began as the pre-implementation blueprint. For exact requests and responses, [`api-contract.md`](./api-contract.md) is authoritative; for the exact schema, `crates/mast-store/migrations/`. These design targets are **not implemented yet**: MAST-owned `Ed25519 + ML-DSA-65` signatures and signed audit checkpoints, continuous JSONL audit export, a direct TLS listener, `systemd-creds` sealing, Passkey PRF unlock, `age1pq1`-compatible Recovery Kit encoding (kits use MAST's own `mast-pq1-` key format), the lock-only token, and the SSH agent / command execution broker.
+This began as the pre-implementation blueprint. For exact requests and responses, [`api-contract.md`](./api-contract.md) is authoritative; for the exact schema, `crates/mast-store/migrations/`. These design targets are **not implemented yet**: continuous JSONL audit export, a direct TLS listener, `systemd-creds` sealing, Passkey PRF unlock, `age1pq1`-compatible Recovery Kit encoding (kits use MAST's own `mast-pq1-` key format), the lock-only token, and the SSH agent / command execution broker.
 
 ---
 
@@ -84,7 +84,7 @@ See [ADR 0002](./adr/0002-post-quantum-cryptography-and-vault-locking.md). MAST 
 | Agent Bearer Tokens | 256-bit CSPRNG opaque token (`mast_ag_<prefix>_<secret>`), stored as `SHA-512` digest | 256-bit (Shor-immune) | Constant-time lookup by prefix + digest verification |
 | Transport TLS | `rustls` + `aws-lc-rs` with `X25519MLKEM768` (FIPS 203 hybrid) | Hybrid PQ KEX | Mandatory default for outbound MCP/HTTP clients and optional CONNECT MITM proxy |
 | Offline Recovery Kit & Exports | Hybrid `ML-KEM-768 + X25519` (`mast-pq1-` keys; `age1pq1` compatibility is a design target) wrapping 256-bit Vault Keys | Hybrid PQ KEM (HNDL-safe) | Protects offline backups and recovery kits against future quantum decryption |
-| MAST-Owned Signatures | Versioned signing trait targeting hybrid `Ed25519 + ML-DSA-65` (FIPS 204) | Hybrid PQ Sig | Planned for signed audit checkpoints and recovery manifests |
+| MAST-Owned Signatures | Hybrid `Ed25519 + ML-DSA-65` (`ed25519-mldsa65-v1`, FIPS 204) | Hybrid PQ Sig | Signs live and archived Audit Log checkpoints and detached archive manifests (`mast-vk1-` public keys; fail-closed AND-combiner) |
 | WebAuthn / Passkeys | Opaque COSE `alg` + public key blob (`webauthn-rs`) | Agile (ecosystem-bound) | Never derives long-term vault encryption keys from classical signatures; ready for COSE `ML-DSA` |
 | OpenSSH CA | Ephemeral 1–15 min certs behind crypto-agile CA trait | Short TTL defeats HNDL | OpenSSH 10+ uses `mlkem768x25519-sha256` KEX; cert lifetime minimizes real-time Shor exposure |
 
@@ -129,13 +129,11 @@ event_hash = SHA-512(
 
 #### Offline archival and verification
 
-`mast audit archive` verifies and writes a contiguous prefix as canonical JSONL. It always retains the live head. A time cutoff stops at the first recent Audit Event even if later timestamps go backwards. A sequence cutoff is exclusive. The writer syncs a private partial file, publishes it by hard link without overwriting, removes the partial name and syncs the directory on Unix. A crash can leave a partial file or a complete file without a committed checkpoint. Check the database before retrying.
+`mast audit archive` verifies and writes a contiguous prefix as canonical JSONL plus a detached signed manifest (`<out>.manifest.json`) signed by `<db dir>/mast-audit-signing.key` (`0600`, configurable via `--audit-signing-key` / `MAST_AUDIT_SIGNING_KEY`). It always retains the live head. A time cutoff stops at the first recent Audit Event even if later timestamps go backwards. A sequence cutoff is exclusive. The writer syncs private partial files, publishes them by hard link without overwriting, removes the partial names and syncs the directory on Unix. A crash can leave a partial file or a complete file without a committed checkpoint. Check the database before retrying.
 
-One `BEGIN IMMEDIATE` transaction checks the previous checkpoint's live archive event, the new range, the row count and the hashes at the boundary. It inserts the checkpoint, deletes the prefix and appends a System `audit.archived` Audit Event to the live head. Its metadata contains `from_seq`, `to_seq`, `archived_count`, `checkpoint_hash_hex` and `archive_sha256_hex`. Failure rolls back all three writes. Optional `--vacuum` runs after commit and truncates the WAL.
+One `BEGIN IMMEDIATE` transaction checks the previous checkpoint's live archive event, the new range, the row count and the hashes at the boundary. It inserts the signed archive checkpoint, prunes superseded rows in `audit_live_checkpoints`, deletes the archived prefix and appends a System `audit.archived` Audit Event to the live head. Its metadata contains `from_seq`, `to_seq`, `archived_count`, `checkpoint_hash_hex` and `archive_sha256_hex`. Failure rolls back all writes. Optional `--vacuum` runs after commit and truncates the WAL.
 
-`mast audit verify` and `POST /api/v1/audit/verify` read one snapshot in bounded pages. Verification starts at genesis or at the latest checkpoint's SHA-512 boundary. It checks every live link, including the matching archive event. A checkpoint with no live rows fails verification and blocks appends. Archived files must be checked separately. Use `mast audit verify-archive` with the trusted file digest and end sequence. For consecutive files, also pass the preceding boundary hash and next sequence.
-
-The checkpoint is unsigned. Changing only the checkpoint or deleting a prefix and inserting a checkpoint cannot preserve a valid live chain without a matching archive event. The hashes are unkeyed. A database writer can rewrite the chain, and a valid suffix can be removed without breaking earlier links. Keep trusted live heads, sequence numbers and archive summaries outside the database to detect such changes.
+`mast audit checkpoint` and `POST /api/v1/audit/checkpoint` sign the current live head (`mast.audit-checkpoint.v1`, `kind = "live"`) into `audit_live_checkpoints` without pruning rows. `mast audit verify` and `POST /api/v1/audit/verify` read one snapshot in bounded pages, start at genesis or at the latest archive checkpoint's SHA-512 boundary, check every live link and matching archive event, and verify both the Ed25519 and ML-DSA-65 halves of every stored checkpoint signature. When an operator exports the public verifying key off-host (`mast audit export-key` or `GET /api/v1/audit/verifying-key`), `mast audit verify --verifying-key` and `mast audit verify-archive --verifying-key` fail closed against unsigned checkpoints, rogue-key re-signing, or full-chain SQLite rewrites made without `mast-audit-signing.key`.
 
 ---
 
@@ -407,7 +405,22 @@ CREATE TABLE audit_checkpoints (
     event_hash      BLOB NOT NULL CHECK (length(event_hash) = 64),
     archived_count  INTEGER NOT NULL CHECK (archived_count > 0),
     archive_sha256  BLOB NOT NULL CHECK (length(archive_sha256) = 32),
-    archived_at     INTEGER NOT NULL
+    archived_at     INTEGER NOT NULL,
+    suite_id        TEXT,                          -- 'ed25519-mldsa65-v1' (migration 0012; NULL on pre-0012 rows)
+    key_id          TEXT,                          -- 64-char SHA-256 hex fingerprint of public_key
+    public_key      TEXT,                          -- 'mast-vk1-...'
+    signature       BLOB,                          -- 3373-byte hybrid Ed25519 + ML-DSA-65 signature
+    signed_at       INTEGER
+) STRICT;
+
+CREATE TABLE audit_live_checkpoints (
+    seq             INTEGER PRIMARY KEY CHECK (seq > 0),
+    event_hash      BLOB NOT NULL CHECK (length(event_hash) = 64),
+    suite_id        TEXT NOT NULL CHECK (length(suite_id) > 0),
+    key_id          TEXT NOT NULL CHECK (length(key_id) = 64),
+    public_key      TEXT NOT NULL CHECK (length(public_key) > 0),
+    signature       BLOB NOT NULL CHECK (length(signature) > 0),
+    signed_at       INTEGER NOT NULL
 ) STRICT;
 ```
 

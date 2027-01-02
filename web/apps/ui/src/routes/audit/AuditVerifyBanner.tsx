@@ -136,9 +136,30 @@ export function AuditVerifyBanner({
                   </Button>
                 )}
                 <span className="text-fg">
+                  {verify.signature_valid === false
+                    ? "Checkpoint hybrid signature verification failed. "
+                    : ""}
                   Preserve a copy of the database before restarting, use Panic Lock to seal Vaults if tampering is
                   suspected, and check any archived files offline.
                 </span>
+              </div>
+            )}
+
+            {verify.signed_checkpoint && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/50 pt-1.5 text-xs">
+                <span className="font-medium text-muted">
+                  Signed {verify.signed_checkpoint.kind} checkpoint #{verify.signed_checkpoint.seq.toLocaleString()}
+                </span>
+                <code className="font-mono text-fg">{verify.signed_checkpoint.suite_id}</code>
+                <span className="text-muted">key</span>
+                <code className="font-mono" title={verify.signed_checkpoint.key_id}>
+                  {truncateHash(verify.signed_checkpoint.key_id, 12, 8)}
+                </code>
+                <CopyButton
+                  value={verify.signed_checkpoint.key_id}
+                  label="Copy key ID"
+                  className="min-h-11 px-2 text-xs sm:h-7 sm:min-h-0"
+                />
               </div>
             )}
 
@@ -193,6 +214,12 @@ export function AuditVerifyBanner({
                     <div className="break-all">
                       <span className="mr-2 font-sans font-medium text-muted">Checkpoint SHA-512:</span>
                       <code className="select-all text-fg">{verify.checkpoint_hash_hex}</code>
+                    </div>
+                  )}
+                  {verify.signed_checkpoint && (
+                    <div className="break-all">
+                      <span className="mr-2 font-sans font-medium text-muted">Signing key ID:</span>
+                      <code className="select-all text-fg">{verify.signed_checkpoint.key_id}</code>
                     </div>
                   )}
                 </div>

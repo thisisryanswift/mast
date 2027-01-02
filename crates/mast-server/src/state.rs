@@ -10,7 +10,7 @@ use mast_access::credential::CredentialSlots;
 use mast_access::vault::VaultUnlocker;
 use mast_broker::{GenericSecretBroker, HttpBroker, HttpOAuthTokenProvider, MitmCa, SshCaBroker};
 use mast_core::*;
-use mast_crypto::{Key256, VaultKeyRing};
+use mast_crypto::{AuditSigningKey, Key256, VaultKeyRing};
 use mast_egress::EgressClientPool;
 use mast_jit::{HttpNotificationDispatcher, JitConfig, JitCoordinator, NotificationDispatcher};
 use mast_mcp::{BundleGateway, McpGateway, OAuthConnections, UpstreamOAuthClient};
@@ -125,6 +125,9 @@ pub struct ServerConfig {
     /// anyone who reaches an uninitialized server do that. [`AppState::new`] refuses a blank one,
     /// and one with whitespace around it, which the Web UI would strip.
     pub setup_token: Option<SecretString>,
+    /// Persistent hybrid `Ed25519 + ML-DSA-65` signing keypair for Audit Log checkpoints
+    /// (`mast-audit-signing.key`, stored outside SQLite). Generated ephemerally when omitted in tests.
+    pub audit_signing_key: Option<Arc<AuditSigningKey>>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -140,6 +143,10 @@ impl std::fmt::Debug for ServerConfig {
             .field("mitm_ca", &self.mitm_ca.is_some())
             .field("oidc_providers", &self.oidc_providers)
             .field("setup_token", &self.setup_token.is_some())
+            .field(
+                "audit_signing_key",
+                &self.audit_signing_key.as_ref().map(|k| k.key_id()),
+            )
             .finish()
     }
 }
@@ -158,6 +165,7 @@ impl ServerConfig {
             oidc_providers: Vec::new(),
             cimd: CimdFetcher::default(),
             setup_token: None,
+            audit_signing_key: None,
         }
     }
 }
@@ -410,6 +418,7 @@ pub struct AppInner {
     pub store: Arc<SqliteStore>,
     pub keyring: Arc<VaultKeyRing>,
     pub host_key: Key256,
+    pub audit_signing_key: Arc<AuditSigningKey>,
     /// The only instance: its locks cover every use of a Service's Credentials.
     pub credentials: Arc<CredentialSlots<SqliteStore>>,
     pub upstream_oauth: Arc<UpstreamOAuthClient>,
@@ -551,10 +560,14 @@ impl AppState {
             credentials.clone(),
         ));
         let bundle_gateway = Arc::new(BundleGateway::new(gateway.clone(), store.clone()));
+        let audit_signing_key = config
+            .audit_signing_key
+            .unwrap_or_else(|| Arc::new(AuditSigningKey::generate()));
         Ok(Self(Arc::new(AppInner {
             store,
             keyring,
             host_key,
+            audit_signing_key,
             credentials,
             upstream_oauth,
             oauth,

@@ -307,6 +307,8 @@ export function createApiClient(opts: ApiClientOptions = {}) {
     // §6 Audit
     listAudit: (q: T.AuditQuery = {}, signal?: AbortSignal) => get<T.AuditListResponse>(`/audit${queryString(q)}`, signal),
     verifyAudit: (signal?: AbortSignal) => post<T.AuditVerifyResponse>("/audit/verify", undefined, signal),
+    auditVerifyingKey: (signal?: AbortSignal) => get<T.AuditVerifyingKeyResponse>("/audit/verifying-key", signal),
+    createAuditCheckpoint: (signal?: AbortSignal) => post<T.AuditCheckpointResponse>("/audit/checkpoint", undefined, signal),
   };
 }
 

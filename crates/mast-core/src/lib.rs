@@ -25,7 +25,8 @@ pub use call_args::{
 pub use canonical::canonical_json_string;
 pub use channel_target::ChannelTargetPreview;
 pub use crypto_types::{
-    CryptoSuiteId, EncryptedEnvelope, UnmatchedHostPolicy, VaultLockPolicy, WrapperKind,
+    AuditCheckpointKind, AuditSignatureSuiteId, CryptoSuiteId, EncryptedEnvelope,
+    UnmatchedHostPolicy, VaultLockPolicy, WrapperKind,
 };
 pub use domain::*;
 pub use error::{MastError, MastResult};
@@ -37,8 +38,8 @@ pub use hashing::{
 pub use id::*;
 pub use scrubber::{OidcProviderId, Scrubbed};
 pub use secret::{
-    ACTION_TOKEN_PREFIX, AGENT_TOKEN_PREFIX, CREDENTIAL_PREFIXES, INVITE_TOKEN_PREFIX,
-    PQ_SECRET_KEY_PREFIX, SecretBytes, SecretString,
+    ACTION_TOKEN_PREFIX, AGENT_TOKEN_PREFIX, AUDIT_SIGNING_SECRET_KEY_PREFIX, CREDENTIAL_PREFIXES,
+    INVITE_TOKEN_PREFIX, PQ_SECRET_KEY_PREFIX, SecretBytes, SecretString,
 };
 
 /// Fewest characters (not bytes) in a User's password or a Vault's master password. The Web UI

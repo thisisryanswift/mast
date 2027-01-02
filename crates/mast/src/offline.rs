@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 
 use mast_core::*;
 use mast_crypto::{
-    Argon2KdfParams, AuditArchive, AuditArchiveSummary, EnvelopeAad, Key256, PqRecoveryKeypair,
-    SealedRecord, VaultKeyRing, decrypt_record, seal_recovery_kit, unseal_recovery_kit,
+    Argon2KdfParams, AuditArchive, AuditArchiveManifest, AuditArchiveSummary, AuditSigningKey,
+    AuditVerifyingKey, EnvelopeAad, Key256, PqRecoveryKeypair, SealedRecord, VaultKeyRing,
+    decrypt_record, default_audit_signing_key_path, seal_recovery_kit, unseal_recovery_kit,
     wrap_vault_key_with_host_key, wrap_vault_key_with_password,
 };
+use mast_server::audit_verify::{CheckpointVerificationMode, verify_store_audit_chain_with_mode};
+use mast_server::routes::audit::live_checkpoint_dto;
 use mast_server::vault_keys::{self, AdminBootstrap};
 use mast_store::traits::AuditCutoff;
 use mast_store::{
@@ -23,6 +26,26 @@ const SUITE: CryptoSuiteId = CryptoSuiteId::MlKem768X25519XChaCha20Poly1305V1;
 
 fn load_host_key(path: &Path) -> Result<Key256, String> {
     mast_crypto::load_or_create_host_key(path).map_err(|e| format!("{e} ({})", path.display()))
+}
+
+pub fn resolve_audit_signing_key_path(override_path: Option<PathBuf>, db: &Path) -> PathBuf {
+    override_path.unwrap_or_else(|| default_audit_signing_key_path(db))
+}
+
+fn load_audit_signing_key(
+    override_path: Option<&Path>,
+    db: &Path,
+) -> Result<(PathBuf, AuditSigningKey), String> {
+    let path = resolve_audit_signing_key_path(override_path.map(Path::to_path_buf), db);
+    let key = mast_crypto::load_or_create_audit_signing_key(&path)
+        .map_err(|e| format!("{e} ({})", path.display()))?;
+    Ok((path, key))
+}
+
+pub fn default_archive_manifest_path(archive_path: &Path) -> PathBuf {
+    let mut os = archive_path.as_os_str().to_os_string();
+    os.push(".manifest.json");
+    PathBuf::from(os)
 }
 
 fn create_private(path: &Path) -> Result<File, String> {
@@ -135,6 +158,7 @@ pub struct InitArgs {
     pub password_env: String,
     pub db: PathBuf,
     pub host_key: PathBuf,
+    pub audit_signing_key: Option<PathBuf>,
     pub recovery_dir: Option<PathBuf>,
 }
 
@@ -142,6 +166,8 @@ pub async fn init(args: InitArgs) -> Result<(), String> {
     let password = read_secret_env(&args.password_env)?;
     let store = open_store(&args.db).await?;
     let host_key = load_host_key(&args.host_key)?;
+    let (audit_key_path, audit_key) =
+        load_audit_signing_key(args.audit_signing_key.as_deref(), &args.db)?;
     let keyring = VaultKeyRing::new();
     let (user, vault) = vault_keys::bootstrap_admin(
         &store,
@@ -177,6 +203,11 @@ pub async fn init(args: InitArgs) -> Result<(), String> {
     );
     println!("  Database:       {}", args.db.display());
     println!("  Host key:       {}", args.host_key.display());
+    println!(
+        "  Audit key:      {} (key_id {}…)",
+        audit_key_path.display(),
+        &audit_key.key_id()[..16]
+    );
     print_kit(&files);
     Ok(())
 }
@@ -188,13 +219,87 @@ async fn audit_store(db: &Path) -> Result<SqliteStore, String> {
     open_store(db).await
 }
 
+pub fn audit_export_key(
+    db: &Path,
+    audit_signing_key: Option<&Path>,
+    out: Option<&Path>,
+    _json: bool,
+) -> Result<(), String> {
+    let (_, signer) = load_audit_signing_key(audit_signing_key, db)?;
+    let doc = signer.verifying_key().to_document();
+    let rendered = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    if let Some(out_path) = out {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        }
+        write_private(out_path, &format!("{rendered}\n"))?;
+    }
+    println!("{rendered}");
+    Ok(())
+}
+
+pub async fn audit_checkpoint(
+    db: &Path,
+    audit_signing_key: Option<&Path>,
+    out: Option<&Path>,
+    _json: bool,
+) -> Result<(), String> {
+    let (_, signer) = load_audit_signing_key(audit_signing_key, db)?;
+    let store = audit_store(db).await?;
+    let result = async {
+        let head = store
+            .latest_audit_event()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "cannot create a checkpoint: Audit Log has no events".to_owned())?;
+        let signed_at = now_ms();
+        let signature = signer
+            .sign_live_checkpoint(head.seq, &head.event_hash, signed_at)
+            .map_err(|e| e.to_string())?;
+        let live = LiveAuditCheckpoint {
+            seq: head.seq,
+            event_hash: head.event_hash,
+            signature,
+        };
+        store
+            .record_live_audit_checkpoint(None, &live)
+            .await
+            .map_err(|e| e.to_string())?;
+        let dto = live_checkpoint_dto(&live);
+        let rendered = serde_json::to_string_pretty(&dto).map_err(|e| e.to_string())?;
+        if let Some(out_path) = out {
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            }
+            write_private(out_path, &format!("{rendered}\n"))?;
+        }
+        println!("{rendered}");
+        Ok(())
+    }
+    .await;
+    store.close().await;
+    result
+}
+
 pub fn verify_archive(
     file: &Path,
+    manifest: Option<&Path>,
+    verifying_key: Option<&Path>,
     prev: Option<&str>,
     start: Option<i64>,
     sha256: Option<&str>,
     end: Option<i64>,
 ) -> Result<(), String> {
+    let pinned_vk = verifying_key
+        .map(AuditVerifyingKey::load_from_file)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let reader =
         BufReader::new(File::open(file).map_err(|e| format!("could not open archive: {e}"))?);
     let summary =
@@ -202,15 +307,46 @@ pub fn verify_archive(
     summary
         .check_completion(sha256, end)
         .map_err(|e| e.to_string())?;
+
+    let default_manifest = default_archive_manifest_path(file);
+    let resolved_manifest = if let Some(explicit) = manifest {
+        Some(explicit.to_path_buf())
+    } else if pinned_vk.is_some() || default_manifest.exists() {
+        Some(default_manifest)
+    } else {
+        None
+    };
+
     let mut output = json!(summary);
     output["valid"] = json!(true);
+    if let Some(manifest_path) = resolved_manifest {
+        let raw_manifest = std::fs::read_to_string(&manifest_path).map_err(|e| {
+            format!(
+                "could not read archive manifest {}: {e}",
+                manifest_path.display()
+            )
+        })?;
+        let parsed_manifest: AuditArchiveManifest = serde_json::from_str(&raw_manifest)
+            .map_err(|_| format!("invalid archive manifest {}", manifest_path.display()))?;
+        parsed_manifest
+            .verify(&summary, pinned_vk.as_ref())
+            .map_err(|e| e.to_string())?;
+        output["signature_valid"] = json!(true);
+        output["suite_id"] = json!(parsed_manifest.suite_id.as_str());
+        output["key_id"] = json!(parsed_manifest.key_id);
+        output["archived_at"] = json!(parsed_manifest.archived_at);
+    } else {
+        output["signature_valid"] = json!(null);
+    }
     println!("{output}");
     Ok(())
 }
 
 pub async fn audit_archive(
     db: &Path,
+    audit_signing_key: Option<&Path>,
     out: &Path,
+    manifest: Option<&Path>,
     days: Option<u64>,
     before_seq: Option<i64>,
     vacuum: bool,
@@ -226,15 +362,63 @@ pub async fn audit_archive(
         }
         _ => return Err("specify one archive cutoff".into()),
     };
+    let (_, signer) = load_audit_signing_key(audit_signing_key, db)?;
+    let manifest_path = manifest
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_archive_manifest_path(out));
+    if manifest_path == out {
+        return Err("manifest path must differ from archive output path".into());
+    }
     let store = audit_store(db).await?;
-    let result = archive_prefix(&store, out, cutoff, vacuum).await;
+    let result = archive_prefix(&store, &signer, out, &manifest_path, cutoff, vacuum).await;
     store.close().await;
     result
 }
 
+fn publish_atomic_file(target: &Path, contents: &[u8]) -> Result<(), String> {
+    let mut partial = target.as_os_str().to_owned();
+    partial.push(format!(".partial.{}", std::process::id()));
+    let partial_path = Path::new(&partial);
+    let mut file = create_private(partial_path)?;
+    let written = file
+        .write_all(contents)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("could not write {}: {e}", partial_path.display()))
+        .and_then(|()| {
+            std::fs::hard_link(partial_path, target).map_err(|e| {
+                format!(
+                    "could not publish {} without overwriting: {e}",
+                    target.display()
+                )
+            })
+        });
+    drop(file);
+    let cleanup = std::fs::remove_file(partial_path).map_err(|e| {
+        format!(
+            "could not remove partial file {}: {e}",
+            partial_path.display()
+        )
+    });
+    written?;
+    cleanup
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("directory sync failed for {}: {e}", parent.display()))
+}
+
 async fn archive_prefix(
     store: &dyn AuditRepo,
+    signer: &AuditSigningKey,
     out: &Path,
+    manifest_path: &Path,
     cutoff: AuditCutoff,
     vacuum: bool,
 ) -> Result<(), String> {
@@ -263,6 +447,18 @@ async fn archive_prefix(
         println!("{}", json!({ "archived_count": 0 }));
         return Ok(());
     };
+    if std::fs::symlink_metadata(out).is_ok() {
+        return Err(format!(
+            "could not publish {} without overwriting: file already exists",
+            out.display()
+        ));
+    }
+    if std::fs::symlink_metadata(manifest_path).is_ok() {
+        return Err(format!(
+            "could not publish {} without overwriting: file already exists",
+            manifest_path.display()
+        ));
+    }
     // A killed writer may leave a private partial file, never a prefix at the final path.
     let mut partial = out.as_os_str().to_owned();
     partial.push(format!(".partial.{}", std::process::id()));
@@ -280,25 +476,48 @@ async fn archive_prefix(
         });
     std::fs::remove_file(&partial).map_err(|e| format!("could not remove partial archive: {e}"))?;
     let summary = published?;
-    // Persist the new directory entry as well as the file before deleting any rows.
-    #[cfg(unix)]
-    {
-        let parent = out
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|e| format!("archive directory sync failed: {e}"))?;
+
+    let archived_at = now_ms();
+    let sig = match signer.sign_archive_checkpoint(
+        summary.to_seq,
+        &summary.event_hash,
+        &summary.archive_sha256,
+        archived_at,
+    ) {
+        Ok(sig) => sig,
+        Err(e) => {
+            let _ = std::fs::remove_file(out);
+            return Err(e.to_string());
+        }
+    };
+    let manifest = AuditArchiveManifest::from_signed_summary(&summary, &sig);
+    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+        let _ = std::fs::remove_file(out);
+        e.to_string()
+    })?;
+    manifest_bytes.push(b'\n');
+    if let Err(e) = publish_atomic_file(manifest_path, &manifest_bytes) {
+        let _ = std::fs::remove_file(out);
+        return Err(e);
     }
 
-    // From here on, keep the durable archive even in case of an ambiguous commit failure.
+    // Persist the new directory entries as well as the files before deleting any rows.
+    #[cfg(unix)]
+    {
+        sync_parent_dir(out)?;
+        if manifest_path.parent() != out.parent() {
+            sync_parent_dir(manifest_path)?;
+        }
+    }
+
+    // From here on, keep the durable archive and manifest even in case of an ambiguous commit failure.
     let checkpoint = AuditCheckpoint {
         seq: summary.to_seq,
         event_hash: summary.event_hash.clone(),
         archived_count: summary.archived_count,
         archive_sha256: summary.archive_sha256.clone(),
-        archived_at: now_ms(),
+        archived_at,
+        signature: Some(sig.clone()),
     };
     store
         .record_checkpoint_and_prune_audit(&checkpoint)
@@ -306,6 +525,10 @@ async fn archive_prefix(
         .map_err(|e| e.to_string())?;
     let mut output = json!(summary);
     output["out_path"] = json!(out.to_string_lossy());
+    output["manifest_path"] = json!(manifest_path.to_string_lossy());
+    output["archived_at"] = json!(archived_at);
+    output["suite_id"] = json!(sig.suite_id.as_str());
+    output["key_id"] = json!(sig.key_id);
     println!("{output}");
     if vacuum {
         store
@@ -350,9 +573,17 @@ async fn write_archive(
     archive.finish().map_err(|e| e.to_string())
 }
 
-pub async fn audit_verify(db: &Path) -> Result<bool, String> {
+pub async fn audit_verify(db: &Path, verifying_key: Option<&Path>) -> Result<bool, String> {
+    let pinned_vk = verifying_key
+        .map(AuditVerifyingKey::load_from_file)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let mode = match &pinned_vk {
+        Some(vk) => CheckpointVerificationMode::Required(vk),
+        None => CheckpointVerificationMode::IfPresent { expected_key: None },
+    };
     let store = audit_store(db).await?;
-    let result = mast_server::audit_verify::verify_store_audit_chain(&store).await;
+    let result = verify_store_audit_chain_with_mode(&store, mode).await;
     store.close().await;
     let result = result.map_err(|e| e.to_string())?;
     println!(

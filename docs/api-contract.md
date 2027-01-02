@@ -647,10 +647,47 @@ type NotificationChannelDto = {
   Optional `event_type` includes exact matches and `exclude_event_types` removes matches before pagination.
   Each is a comma-separated list of 1–32 names matching `[a-z0-9._-]{1,128}`.
   Empty items or invalid lists return `422 validation_error`. All filters apply together, so exclusions win.
-- `POST /api/v1/audit/verify`
-  Returns `200 OK` with the following fields even when verification detects a broken chain.
+- `GET /api/v1/audit/verifying-key` (authenticated User)
+  Response `200 OK`: `AuditVerifyingKeyResponse`
+  Returns the instance's public hybrid `Ed25519 + ML-DSA-65` (`ed25519-mldsa65-v1`) verifying key and its SHA-256 `key_id` fingerprint so operators can store it off-host and detect full-chain SQLite rewrites offline. Private key material lives outside SQLite in `mast-audit-signing.key` (`0600`) and is never exposed over HTTP.
+- `POST /api/v1/audit/checkpoint` (Admin User + CSRF)
+  Response `200 OK`: `{ "checkpoint": AuditSignedCheckpointDto }`
+  Signs and persists a live hybrid `Ed25519 + ML-DSA-65` checkpoint at the current live Audit Log head (`403 forbidden` for non-admin `member` Users; `409 conflict` if the Audit Log has no events).
+- `POST /api/v1/audit/verify` (also accepted via `GET /api/v1/audit/verify`; authenticated User)
+  Returns `200 OK` with the following fields even when verification detects a broken chain or invalid checkpoint signature.
 
 ```ts
+type AuditSignatureSuiteId = "ed25519-mldsa65-v1";
+type AuditCheckpointKind = "live" | "archive";
+
+type AuditVerifyingKeyResponse = {
+  v: 1;
+  suite_id: AuditSignatureSuiteId;
+  key_id: string;     // 64-char lowercase SHA-256 hex fingerprint
+  public_key: string; // "mast-vk1-..."
+};
+
+type AuditSignedCheckpointDto = {
+  seq: number;
+  event_hash_hex: string;
+  kind: AuditCheckpointKind;
+  archive_sha256_hex: string | null;
+  suite_id: AuditSignatureSuiteId;
+  key_id: string;
+  public_key: string;
+  signature: string;  // unpadded base64url hybrid Ed25519 + ML-DSA-65 signature
+  signed_at: number;  // Unix milliseconds
+};
+
+type AuditSignedCheckpointSummaryDto = {
+  seq: number;
+  event_hash_hex: string;
+  kind: AuditCheckpointKind;
+  suite_id: AuditSignatureSuiteId;
+  key_id: string;
+  signed_at: number;
+};
+
 type AuditVerifyResponse = {
   valid: boolean;
   checked_count: number;
@@ -660,24 +697,27 @@ type AuditVerifyResponse = {
   checkpoint_hash_hex: string | null;
   archive_sha256_hex: string | null;
   archived_at: number | null; // Unix milliseconds
+  checkpoint_signed: boolean | null;
+  signature_valid: boolean | null;
+  signed_checkpoint: AuditSignedCheckpointSummaryDto | null;
 };
 ```
 
-Verification reads the instance-wide live segment in one SQLite snapshot, independent of list filters.
-Without a checkpoint the last four fields are null and verification starts at genesis.
+Verification reads the instance-wide live segment and stored checkpoints in one SQLite snapshot, independent of list filters.
+Without an archive checkpoint, `checkpoint_seq`, `checkpoint_hash_hex`, `archive_sha256_hex`, `archived_at`, and `checkpoint_signed` are `null` and chain verification starts at genesis.
 Otherwise the latest row in `audit_checkpoints` supplies the last archived sequence and its SHA-512 hash,
-the SHA-256 of the entire JSONL file and the time of archival. The first live sequence must follow that
-checkpoint. A matching System `audit.archived` Audit Event must be present in the verified live chain.
+the SHA-256 of the entire JSONL file, the time of archival, and (for archives created on `v1.1+`) its hybrid signature.
+The first live sequence must follow that checkpoint, and a matching System `audit.archived` Audit Event must be present in the verified live chain.
+
+When any signed checkpoint exists (either an archived checkpoint in `audit_checkpoints` or a live checkpoint in `audit_live_checkpoints`), verification also checks **both** the Ed25519 signature and the FIPS 204 ML-DSA-65 signature against the server's `mast-audit-signing.key` (and confirms every live checkpoint's `(seq, event_hash)` is present in the live chain), setting `signature_valid` (`true` or `false`) and `signed_checkpoint`. Pre-`0012` databases without signed checkpoints return `signature_valid: null` and `signed_checkpoint: null`.
 
 `checked_count` includes the first broken link, if any. `head_hash_hex` is the last successfully checked
 live hash or null. A missing archive event or empty live segment after a checkpoint gives `valid: false`
-and `first_invalid_seq: checkpoint_seq + 1` unless a specific link failure was found first.
+and `first_invalid_seq: checkpoint_seq + 1` unless a specific link or signature failure was found first.
 
-The offline `mast audit archive` command writes the archive and records its checkpoint. Neither this
-endpoint nor `mast audit verify` reads that file. Use `mast audit verify-archive FILE --expected-sha256 HEX --expected-end-seq N`
-with the saved `archive_sha256_hex` and `to_seq` to check the exact file and detect a missing suffix.
-The checkpoint is unsigned. Its matching event detects a substituted checkpoint under an unchanged chain.
-Anyone able to rewrite both can recompute the hashes. Keep trusted archive summaries and live heads separately.
+Export and store the public verifying key off-host (`GET /api/v1/audit/verifying-key` or `mast audit export-key --out audit-vk.json`).
+Offline `mast audit verify --verifying-key audit-vk.json` fails closed if no signed checkpoint exists, if an archive checkpoint is unsigned, or if a database writer rewrote `audit_events` without `mast-audit-signing.key`.
+Offline `mast audit archive` signs the archive checkpoint and writes a detached signed manifest (`<out>.manifest.json`), which `mast audit verify-archive FILE --verifying-key audit-vk.json` verifies alongside the JSONL chain and SHA-256 digest.
 
 ```ts
 type AuditEventDto = {

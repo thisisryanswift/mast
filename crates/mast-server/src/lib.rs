@@ -186,7 +186,9 @@ pub fn build_router_with_ui_dir(state: AppState, ui_dir: Option<UiDir>) -> Route
             post(notifications::test),
         )
         .route("/audit", get(audit::list))
-        .route("/audit/verify", post(audit::verify))
+        .route("/audit/verify", get(audit::verify).post(audit::verify))
+        .route("/audit/verifying-key", get(audit::verifying_key))
+        .route("/audit/checkpoint", post(audit::checkpoint))
         .fallback(spa::json_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),

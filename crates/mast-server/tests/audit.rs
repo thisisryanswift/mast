@@ -38,6 +38,7 @@ async fn verification_pages_from_the_checkpoint_and_reports_the_first_corrupt_ro
             archived_count: 1,
             archive_sha256: vec![1; 32],
             archived_at: 1,
+            signature: None,
         })
         .await
         .unwrap();
@@ -153,6 +154,7 @@ async fn a_checkpoint_requires_a_matching_live_archive_event_even_when_all_links
             archived_count: 1,
             archive_sha256: vec![1; 32],
             archived_at: 2,
+            signature: None,
         })
         .await
         .unwrap();
@@ -177,4 +179,192 @@ async fn a_checkpoint_requires_a_matching_live_archive_event_even_when_all_links
         assert_eq!(missing["first_invalid_seq"], 2);
         assert_eq!(missing["checked_count"], last - 1);
     }
+}
+
+#[tokio::test]
+async fn signed_checkpoint_and_verifying_key_endpoints_enforce_rbac_and_detect_db_tampering() {
+    use common::PASSWORD;
+    use mast_core::{AUDIT_SIGNING_SECRET_KEY_PREFIX, AuditCheckpointKind, LiveAuditCheckpoint};
+    use mast_crypto::{AuditCheckpointClaim, AuditSigningKey, AuditVerifyingKey};
+    use reqwest::Method;
+
+    let mut h = Harness::start().await;
+    h.setup_admin().await;
+    let (member_cookie, _, _) = h.invite_user("bob", PASSWORD).await;
+
+    // Anonymous callers are rejected fail-closed (401) on all audit endpoints.
+    assert_eq!(
+        h.anonymous(Method::GET, "/api/v1/audit/verifying-key", None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.anonymous(Method::GET, "/api/v1/audit/verify", None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.req_with_cookie(Method::POST, "/audit/checkpoint", Some(json!({})), None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Missing CSRF header on POST /audit/checkpoint is rejected (403).
+    assert_eq!(
+        h.browser(Method::POST, "/api/v1/audit/checkpoint")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Both Admin and Member can read the public verifying key; private key material never leaks.
+    let vk_admin = h
+        .get("/audit/verifying-key")
+        .await
+        .expect_status(StatusCode::OK);
+    let vk_member = h
+        .req_with_cookie(
+            Method::GET,
+            "/audit/verifying-key",
+            None,
+            member_cookie.as_deref(),
+        )
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(vk_admin, vk_member);
+    assert_eq!(vk_admin["v"], 1);
+    assert_eq!(vk_admin["suite_id"], "ed25519-mldsa65-v1");
+    assert!(
+        !vk_admin
+            .to_string()
+            .contains(AUDIT_SIGNING_SECRET_KEY_PREFIX)
+    );
+    let exported_vk = AuditVerifyingKey::parse(&vk_admin.to_string()).unwrap();
+
+    // Member is forbidden (403) from creating an instance-wide signed checkpoint.
+    let member_cp = h
+        .req_with_cookie(
+            Method::POST,
+            "/audit/checkpoint",
+            Some(json!({})),
+            member_cookie.as_deref(),
+        )
+        .await
+        .expect_status(StatusCode::FORBIDDEN);
+    assert_eq!(member_cp["error"]["code"], "forbidden");
+
+    // Admin signs a live checkpoint at the current head; signature verifies offline with exported_vk.
+    let created = h
+        .post("/audit/checkpoint", json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    let cp = &created["checkpoint"];
+    let cp_seq = cp["seq"].as_i64().unwrap();
+    assert!(cp_seq >= 1);
+    assert_eq!(cp["kind"], "live");
+    assert_eq!(cp["suite_id"], "ed25519-mldsa65-v1");
+    assert_eq!(cp["key_id"], exported_vk.key_id());
+    let claim = AuditCheckpointClaim {
+        suite_id: exported_vk.suite_id(),
+        key_id: cp["key_id"].as_str().unwrap().to_owned(),
+        seq: cp_seq,
+        event_hash_hex: cp["event_hash_hex"].as_str().unwrap().to_owned(),
+        kind: AuditCheckpointKind::Live,
+        archive_sha256_hex: None,
+        signed_at: cp["signed_at"].as_i64().unwrap(),
+    };
+    exported_vk
+        .verify_checkpoint_base64(&claim, cp["signature"].as_str().unwrap())
+        .unwrap();
+
+    // Both GET and POST /audit/verify report the verified signed checkpoint.
+    for method in [Method::GET, Method::POST] {
+        let verified = h
+            .req(method, "/audit/verify", None)
+            .await
+            .expect_status(StatusCode::OK);
+        assert_eq!(verified["valid"], true);
+        assert_eq!(verified["signature_valid"], true);
+        assert_eq!(verified["signed_checkpoint"]["seq"], cp_seq);
+        assert_eq!(verified["signed_checkpoint"]["kind"], "live");
+        assert_eq!(
+            verified["signed_checkpoint"]["key_id"],
+            exported_vk.key_id()
+        );
+    }
+
+    // Flipping 1 bit in Ed25519 half (byte 0) fails verification; restoring and flipping ML-DSA-65 half (byte 128) also fails.
+    let store = h.state.store.clone();
+    store
+        .tamper_live_checkpoint_signature(cp_seq, 0)
+        .await
+        .unwrap();
+    let bad_ed = h
+        .post("/audit/verify", json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(bad_ed["valid"], false);
+    assert_eq!(bad_ed["signature_valid"], false);
+    assert_eq!(bad_ed["first_invalid_seq"], cp_seq);
+    store
+        .tamper_live_checkpoint_signature(cp_seq, 0)
+        .await
+        .unwrap();
+
+    store
+        .tamper_live_checkpoint_signature(cp_seq, 128)
+        .await
+        .unwrap();
+    let bad_pq = h
+        .post("/audit/verify", json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(bad_pq["valid"], false);
+    assert_eq!(bad_pq["signature_valid"], false);
+    assert_eq!(bad_pq["first_invalid_seq"], cp_seq);
+
+    // Replacing the SQLite checkpoint with one signed by a rogue keypair is caught by the server's key.
+    let rogue = AuditSigningKey::generate();
+    let head = store.latest_audit_event().await.unwrap().unwrap();
+    let rogue_sig = rogue
+        .sign_live_checkpoint(head.seq, &head.event_hash, 999)
+        .unwrap();
+    store
+        .overwrite_live_checkpoint(&LiveAuditCheckpoint {
+            seq: head.seq,
+            event_hash: head.event_hash,
+            signature: rogue_sig,
+        })
+        .await
+        .unwrap();
+    let bad_key = h
+        .post("/audit/verify", json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(bad_key["valid"], false);
+    assert_eq!(bad_key["signature_valid"], false);
+
+    // Re-sign legitimately, then forge a fresh SHA-512 chain from genesis in SQLite: verify rejects it!
+    h.post("/audit/checkpoint", json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    let forged_events = [
+        AuditRecord::PasswordLoginDenied { user: None }.at(10),
+        AuditRecord::PasswordLoginDenied { user: None }.at(20),
+    ];
+    store
+        .forge_rewritten_audit_chain(&forged_events, false)
+        .await
+        .unwrap();
+    let rewritten = h
+        .post("/audit/verify", json!({}))
+        .await
+        .expect_status(StatusCode::OK);
+    assert_eq!(rewritten["valid"], false);
 }

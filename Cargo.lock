@@ -774,6 +774,7 @@ dependencies = [
  "ed25519",
  "sha2 0.11.3",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1638,10 +1639,12 @@ dependencies = [
  "argon2",
  "base64 0.22.1",
  "chacha20poly1305",
+ "ed25519-dalek",
  "hex",
  "hkdf",
  "hmac",
  "mast-core",
+ "ml-dsa",
  "ml-kem",
  "rand 0.8.8",
  "rustls",

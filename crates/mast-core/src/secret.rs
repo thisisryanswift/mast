@@ -79,12 +79,15 @@ pub const ACTION_TOKEN_PREFIX: &str = "mast_act_";
 pub const INVITE_TOKEN_PREFIX: &str = "mast_inv_";
 /// Secret half of a Recovery Kit or User keypair.
 pub const PQ_SECRET_KEY_PREFIX: &str = "mast-pq1-sec-";
+/// Secret half of a MAST audit checkpoint signing keypair.
+pub const AUDIT_SIGNING_SECRET_KEY_PREFIX: &str = "mast-ask1-sec-";
 
 /// How every credential begins that MAST itself hands out in a recognizable form. Text with any
 /// of these is redacted, so a new kind of credential belongs here.
-pub const CREDENTIAL_PREFIXES: [&str; 4] = [
+pub const CREDENTIAL_PREFIXES: [&str; 5] = [
     AGENT_TOKEN_PREFIX,
     ACTION_TOKEN_PREFIX,
     INVITE_TOKEN_PREFIX,
     PQ_SECRET_KEY_PREFIX,
+    AUDIT_SIGNING_SECRET_KEY_PREFIX,
 ];

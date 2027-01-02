@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use mast_core::*;
-use mast_store::AuditRepo;
+use mast_store::{AuditRepo, UserRepo};
 
 #[tokio::test]
 async fn typed_records_are_chained_exactly_as_rendered() {
@@ -61,6 +61,7 @@ async fn pruning_requires_a_matching_prefix_and_retains_the_live_head() {
         archived_count: 1,
         archive_sha256: vec![1; 32],
         archived_at: T0,
+        signature: None,
     };
     assert!(
         s.record_checkpoint_and_prune_audit(&checkpoint)
@@ -184,6 +185,7 @@ async fn verification_snapshot_survives_an_archive_commit_between_pages() {
             archived_count: 2,
             archive_sha256: vec![2; 32],
             archived_at: T0,
+            signature: None,
         })
         .await
         .unwrap();
@@ -248,6 +250,7 @@ async fn a_new_archive_cannot_hide_a_missing_checkpoint_event() {
         archived_count: 1,
         archive_sha256: vec![1; 32],
         archived_at: T0,
+        signature: None,
     };
     store
         .record_checkpoint_and_prune_audit(&checkpoint)
@@ -276,4 +279,97 @@ async fn a_new_archive_cannot_hide_a_missing_checkpoint_event() {
         Some(checkpoint)
     );
     assert_eq!(store.min_audit_seq().await.unwrap(), Some(2));
+}
+
+#[tokio::test]
+async fn signed_live_and_archive_checkpoints_enforce_admin_rbac_and_prevent_unsigned_downgrade() {
+    let s = store().await;
+    let mut admin = user("admin");
+    admin.role = UserRole::Admin;
+    s.create_user(&admin).await.unwrap();
+    let member = user("member");
+    s.create_user(&member).await.unwrap();
+
+    let first = s.append_audit_event(audit_event("first")).await.unwrap();
+    let second = s.append_audit_event(audit_event("second")).await.unwrap();
+    let third = s.append_audit_event(audit_event("third")).await.unwrap();
+
+    let sig = AuditCheckpointSignature {
+        suite_id: AuditSignatureSuiteId::Ed25519MlDsa65V1,
+        key_id: "a".repeat(64),
+        public_key: "mast-vk1-test".into(),
+        signature: vec![0x55; 128],
+        signed_at: T0,
+    };
+    let live_first = LiveAuditCheckpoint {
+        seq: first.seq,
+        event_hash: first.event_hash.clone(),
+        signature: sig.clone(),
+    };
+
+    // Non-admin User is rejected under BEGIN IMMEDIATE.
+    let err = s
+        .record_live_audit_checkpoint(Some(&member.id), &live_first)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MastError::Forbidden(_)));
+
+    // Admin User and offline (None) calls succeed; mismatched event_hash is rejected.
+    let bad_hash = LiveAuditCheckpoint {
+        seq: first.seq,
+        event_hash: vec![0; 64],
+        signature: sig.clone(),
+    };
+    assert!(
+        s.record_live_audit_checkpoint(None, &bad_hash)
+            .await
+            .is_err()
+    );
+
+    s.record_live_audit_checkpoint(Some(&admin.id), &live_first)
+        .await
+        .unwrap();
+    let live_third = LiveAuditCheckpoint {
+        seq: third.seq,
+        event_hash: third.event_hash.clone(),
+        signature: sig.clone(),
+    };
+    s.record_live_audit_checkpoint(None, &live_third)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.latest_live_audit_checkpoint().await.unwrap().unwrap().seq,
+        third.seq
+    );
+
+    // An unsigned archive checkpoint covering `seq <= 2` must NOT supersede a signed live checkpoint!
+    let unsigned_archive = AuditCheckpoint {
+        seq: second.seq,
+        event_hash: second.event_hash.clone(),
+        archived_count: 2,
+        archive_sha256: vec![9; 32],
+        archived_at: T0,
+        signature: None,
+    };
+    assert!(
+        s.record_checkpoint_and_prune_audit(&unsigned_archive)
+            .await
+            .is_err()
+    );
+
+    // A signed archive checkpoint covering `seq <= 2` succeeds, prunes `live_first`, and keeps `live_third`.
+    let signed_archive = AuditCheckpoint {
+        signature: Some(sig),
+        ..unsigned_archive
+    };
+    assert_eq!(
+        s.record_checkpoint_and_prune_audit(&signed_archive)
+            .await
+            .unwrap(),
+        2
+    );
+    let snapshot = s.audit_snapshot().await.unwrap();
+    assert!(snapshot.checkpoint().unwrap().signature.is_some());
+    assert_eq!(snapshot.live_checkpoints().len(), 1);
+    assert_eq!(snapshot.live_checkpoints()[0].seq, third.seq);
 }

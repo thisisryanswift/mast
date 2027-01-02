@@ -1,6 +1,7 @@
 //! Post-quantum-ready envelope encryption, per-Vault keyring, recovery kits, and audit hashing.
 
 pub mod audit;
+pub mod audit_signing;
 pub mod envelope;
 pub mod kdf;
 pub mod keyring;
@@ -11,6 +12,7 @@ pub mod totp;
 pub mod user_pq;
 
 pub use audit::*;
+pub use audit_signing::*;
 pub use envelope::*;
 pub use kdf::*;
 pub use keyring::*;

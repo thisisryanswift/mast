@@ -41,6 +41,7 @@ libc.workspace = true
 [dev-dependencies]
 # With default features: `tests/cli_remote.rs` runs against the demo upstream.
 mast-server.workspace = true
+mast-store = { workspace = true, features = ["test-support"] }
 axum.workspace = true
 futures.workspace = true
 http.workspace = true

@@ -26,6 +26,46 @@ describe("MastAdminClient", () => {
     expect(fetch.mock.calls[1]![1]!.method).toBe("POST");
   });
 
+  it("fetches the audit verifying key and signs a live checkpoint at contract paths", async () => {
+    const fetch = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(
+        json(200, {
+          v: 1,
+          suite_id: "ed25519-mldsa65-v1",
+          key_id: "f".repeat(64),
+          public_key: "mast-vk1-test",
+        }),
+      )
+      .mockResolvedValueOnce(
+        json(200, {
+          checkpoint: {
+            seq: 12,
+            event_hash_hex: "a".repeat(128),
+            kind: "live",
+            archive_sha256_hex: null,
+            suite_id: "ed25519-mldsa65-v1",
+            key_id: "f".repeat(64),
+            public_key: "mast-vk1-test",
+            signature: "sig",
+            signed_at: 1700000000000,
+          },
+        }),
+      );
+    const c = new MastAdminClient({ baseUrl: BASE, sessionCookie: "s", fetch });
+
+    const vk = await c.auditVerifyingKey();
+    expect(vk.suite_id).toBe("ed25519-mldsa65-v1");
+    const cp = await c.createAuditCheckpoint();
+    expect(cp.checkpoint.seq).toBe(12);
+
+    const [getCall, postCall] = fetch.mock.calls;
+    expect(`${getCall![1]!.method} ${getCall![0]}`).toBe(`GET ${BASE}/api/v1/audit/verifying-key`);
+    expect(new Headers(getCall![1]!.headers).get("x-mast-csrf")).toBeNull();
+    expect(`${postCall![1]!.method} ${postCall![0]}`).toBe(`POST ${BASE}/api/v1/audit/checkpoint`);
+    expect(new Headers(postCall![1]!.headers).get("x-mast-csrf")).toBe("1");
+  });
+
   it("sends X-MAST-CSRF only on mutating requests", async () => {
     const fetch = vi.fn<FetchLike>(async () => json(200, {}));
     const c = new MastAdminClient({ baseUrl: BASE, fetch });

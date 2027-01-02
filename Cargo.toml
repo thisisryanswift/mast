@@ -41,6 +41,7 @@ base64 = "0.22"
 bytes = "1"
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
+ed25519-dalek = "3"
 futures = "0.3"
 glob-match = "0.2"
 hex = "0.4"
@@ -53,6 +54,7 @@ hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server",
 ipnet = "2.10"
 libc = "0.2"
 mime_guess = "2"
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
 ml-kem = "0.2"
 openssl = "0.10"
 rand = "0.8"
@@ -90,6 +92,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ml-dsa]
 opt-level = 3
 
 [profile.dev.package.ml-kem]
